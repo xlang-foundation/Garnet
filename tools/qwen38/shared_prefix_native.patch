@@ -1,0 +1,2815 @@
+--- a/engine/src/attention.cu
++++ b/engine/src/attention.cu
+@@ -116,6 +116,7 @@
+     const int z = lr.lane(t);
+     tl = t - lr.first(z);
+     pos_dev = lanes.pos + z, page_table = lane_sel(lanes.page_table, z), rope.delta = lanes.rope_delta + z;
++    if (lanes.tree) tree = lanes.tree + z;
+   }
+   bool is_q = slot < kHeads;
+   int head = is_q ? slot : slot - kHeads;
+@@ -140,7 +141,7 @@
+   };
+   if (!tree) rotation(pos + delta);
+   pdl_wait();
+-  if (tree) rotation(*pos_dev + tree->depth[t] + delta);
++  if (tree) rotation(*pos_dev + tree->depth[tl] + delta);
+   __shared__ float xs[kHeadDim];
+   __shared__ float red[kHeadDim / 32];
+   float x = src[d];
+@@ -178,7 +179,7 @@
+ // Block per (query head, 16-query tile), 256 threads. Thread t: scores for row t/16, keys t%16 and
+ // t%16 + 16; output column t for all 16 rows.
+ template <class KV>
+-__global__ void __launch_bounds__(256) attention_kernel(const float* q, const float* qg, int T, int pos0, const KV* kc,
++__global__ void __launch_bounds__(256) attention_kernel(const float* q, const float* qg, int T, int pos0, int ldq, const KV* kc,
+                                                         const KV* vc, const int32_t* page_table, float* out) {
+   extern __shared__ float smem[];
+   float* sQ = smem;               // [kBq][kPad]
+@@ -255,7 +256,7 @@
+   int d = tid;
+   for (int r = 0; r < nq; r++) {
+     int t = q0 + r;
+-    float gate = qg[(int64_t(t) * kHeads + h) * (2 * kHeadDim) + kHeadDim + d];
++    float gate = qg[int64_t(t) * ldq + (2 * h + 1) * kHeadDim + d];
+     out[(int64_t(t) * kHeads + h) * kHeadDim + d] = acc[r] / sL[r] * (1.f / (1.f + expf(-gate)));
+   }
+ }
+@@ -452,6 +453,7 @@
+ // NVFP4 KV: the same with the 144-byte rows, converted to f16 (exact) and f16 MMAs (Q and P in f16).
+ constexpr int kTcChunk = 32;
+ constexpr int kTcMaxT = 8;
++constexpr int kTcWideWarps = 16 * kGqa / 8;
+ constexpr int kTcRowBytes = kHeadDim * 2;
+ constexpr int kTcStageBytes = 2 * kTcChunk * kTcRowBytes;  // K, then V
+ 
+@@ -534,18 +536,23 @@
+ // its position and page table).
+ // t0: the rows are tokens t0 .. t0 + T - 1 of a chain from *pos_dev (q and the partials from row t0): a verify block
+ // of 9..16 rows is two launches of at most 8 (a column's arithmetic is the same, so the rows stay the decode's).
+-template <class KV, bool kBatch = false>
+-__global__ void __launch_bounds__(kTcMaxT * 32 + kTcProd, 1) attention_tc_kernel(const float* q, const int32_t* pos_dev, int T,
++template <class KV, bool kBatch = false, bool kTree = false, bool kWide = false>
++__global__ void __launch_bounds__((kWide ? kTcWideWarps : kTcMaxT) * 32 + kTcProd, 1) attention_tc_kernel(const float* q, const int32_t* pos_dev, int T,
+                                                                              const KV* kc, const KV* vc,
+                                                                              const int32_t* page_table, int splits,
+                                                                              DecPartial part, SeqLanes lanes, int t0 = 0) {
+   pdl_trigger();
++  static_assert(!kTree || kBatch);
++  static_assert(!kWide || kTree);
+   if (t0) {
+     const int64_t rows = int64_t(t0) * kHeads;
+     q += rows * kHeadDim, part.acc += rows * splits * kHeadDim, part.ml += rows * splits * 2;
+   }
++  const int z = blockIdx.z;
++  int branch = 0;
++  const SpecTree* tree = nullptr;
+   if constexpr (kBatch) {
+-    const int z = blockIdx.z;
++    if constexpr (kTree) tree = lanes.tree + z;
+     const LaneRows lr = lanes.lr.live();
+     const int64_t rows = int64_t(lr.first(z)) * kHeads;
+     q += rows * kHeadDim, pos_dev = lanes.pos + z, page_table = lane_sel(lanes.page_table, z);
+@@ -562,13 +569,35 @@
+   const uint32_t sbase = uint32_t(__cvta_generic_to_shared(tc_smem));
+   // FP8 / NVFP4: the two 16-bit chunks the MMAs read, after the raw slots.
+   const uint32_t cbase = sbase + kR * kStageBytes;
+-  const int g = blockIdx.x, split = blockIdx.y;
++  const int g = blockIdx.x;
++  int split = blockIdx.y;
+   const int ncw = blockDim.x / 32 - kTcProdWarps;  // compute warps
+   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+   // The position is advanced only at the end of a step / chunk (host-synchronized): read before the wait.
+   // pos0: the first key of this step (the producers read the keys before it ahead of the PDL wait); p0: the
+   // position of this launch's first row.
+-  const int pos0 = *pos_dev, p0 = pos0 + t0, kmax = p0 + T;
++  const int pos0 = *pos_dev, p0 = pos0 + (kTree ? 0 : t0);
++  // Wider trees add physical rows and keep the same eight logical draft positions.
++  const int kmax = p0 + (kTree ? kTcMaxT : T);
++  bool tail = false;
++  int leaf = 0, leaf_depth = 0;
++  if constexpr (kTree) {
++    const int first_tail = (pos0 / kTcChunk) % splits;
++    const int last_tail = ((kmax - 1) / kTcChunk) % splits;
++    if (split >= splits) {
++      const int extra = split - splits;
++      branch = 1 + extra / 2;
++      if (extra % 2 && first_tail == last_tail) return;
++      split = extra % 2 ? last_tail : first_tail;
++    }
++    tail = split == first_tail || split == last_tail;
++    if (tail) {
++      pdl_wait();
++      if (branch >= tree->npaths) return;
++      leaf = tree->leaf[branch];
++      leaf_depth = tree->depth[leaf];
++    }
++  }
+   const int nchunks = (kmax + kTcChunk - 1) / kTcChunk;
+   if (split >= nchunks) return;
+   const int nmine = (nchunks - split + splits - 1) / splits;  // chunks split, split + splits, ...
+@@ -594,8 +623,21 @@
+         const int key = c * kTcChunk + r;
+         if (phase == 0 && key >= pos0) continue;
+         if (phase == 1 && key < pos0) continue;
+-        const bool ok = key < kmax;
+-        const int64_t row = (int64_t(page) * kPageTokens + key % kPageTokens) * kKvHeads + g;
++        bool ok = key < kmax;
++        int physical_key = key;
++        int physical_page = page;
++        if constexpr (kTree) {
++          if (key >= pos0) {
++            const int depth = key - pos0;
++            ok = tail && depth <= leaf_depth;
++            if (ok) {
++              physical_key = pos0 + tree->path[leaf][depth];
++              physical_page = __ldg(page_table + physical_key / kPageTokens);
++            }
++          }
++        }
++        const int64_t row =
++            (int64_t(physical_page) * kPageTokens + physical_key % kPageTokens) * kKvHeads + g;
+         const uint32_t off = kRaw ? r * kRowBytes + col * 16 : tc_swz(r, col);  // (FP8 / NVFP4: swizzled when converted)
+         cp_async16z(st + off, kv_row_ptr(kc, row) + col * 16, ok);
+         cp_async16z(st + kTcChunk * kRowBytes + off, kv_row_ptr(vc, row) + col * 16, ok);
+@@ -653,8 +695,13 @@
+   const int lm = lane / 8, lr = lane % 8;  // ldmatrix: matrix, row
+   const int qcol = lane / 4, c2 = 2 * (lane % 4);  // fragment row / column pair
+   const int ncols = T * kGqa, ntile = (ncols + 7) / 8;
+-  const int nfull = ncw == ntile ? ntile : ncw - kTcGrpWarps;
+-  auto col_kt = [&](int col) { return col < ncols ? p0 + col / kGqa + 1 : 0; };  // keys column col sees
++  const int nfull = kWide || ncw == ntile ? ntile : ncw - kTcGrpWarps;
++  auto col_kt = [&](int col) {
++    if (col >= ncols) return 0;
++    const int row = col / kGqa;
++    if constexpr (kTree) return p0 + tree->depth[t0 + row] + 1;
++    return p0 + row + 1;
++  };
+   // B fragments of Q^T for tile j (k = dims, n = 8 columns), pre-scaled.
+   auto load_q = [&](int j, uint32_t (&qf)[kHeadDim / 16][2]) {
+     const float scale = rsqrtf(float(kHeadDim));
+@@ -695,6 +742,9 @@
+   // The partial results of a column: written when the split holds keys it sees.
+   auto store = [&](int col, int kt, const float* od, int stride, int nd, int dm0, float m_, float l_, bool ml) {
+     if (split * kTcChunk >= kt) return;  // empty split of this column (kt = 0: no column): combine skips it
++    if constexpr (kTree) {
++      if (tail && tree->owner[t0 + col / kGqa] != branch) return;
++    }
+     const int64_t row = int64_t(col / kGqa) * kHeads + g * kGqa + col % kGqa;
+     float* dst = part.acc + (row * splits + split) * kHeadDim + qcol;
+ #pragma unroll
+@@ -702,7 +752,7 @@
+     if (ml && qcol == 0) part.ml[(row * splits + split) * 2] = m_, part.ml[(row * splits + split) * 2 + 1] = l_;
+   };
+ 
+-  if (warp >= nfull) {
++  if (!kWide && warp >= nfull) {
+     // Group: tiles nfull .. ntile - 1 (ng = 1 or 2; a decode's one tile). Warp gw computes the scores
+     // of key tile gw % 2 of tile gw / 2 and the P V of a quarter of the dims of every group tile; maxima
+     // and P go through shared memory, and the row sum of a tile is added by its key-tile-0 warp in the
+@@ -825,7 +875,7 @@
+   int ktc[2];
+ #pragma unroll
+   for (int e = 0; e < 2; e++) ktc[e] = col_kt(8 * j + c2 + e);
+-  const int ktile = col_kt(min(8 * j + 7, ncols - 1));
++  const int ktile = kTree ? kmax : col_kt(min(8 * j + 7, ncols - 1));
+   uint32_t qf[kHeadDim / 16][2];
+   load_q(j, qf);
+   float o[kHeadDim / 16][4];
+@@ -978,7 +1028,7 @@
+ __host__ __device__ constexpr int fa_splits(int bend) { return bend > kFaSplitMin ? kFaSplits : 1; }
+ 
+ template <class KV, int kF8 = 0>
+-__global__ void __launch_bounds__(kFaWarps * 32, 1) attention_fa_kernel(const float* q, const float* qg, int T, int pos0,
++__global__ void __launch_bounds__(kFaWarps * 32, 1) attention_fa_kernel(const float* q, const float* qg, int T, int pos0, int ldq,
+                                                                         const KV* kc, const KV* vc,
+                                                                         const int32_t* page_table, float* out,
+                                                                         float* part, const uint8_t* v8 = nullptr,
+@@ -1409,7 +1459,7 @@
+       continue;
+     }
+     const float inv = 1.f / l[r];
+-    const float* gate = qg + row * (2 * kHeadDim) + kHeadDim;
++    const float* gate = qg + (row / kHeads) * ldq + (2 * (row % kHeads) + 1) * kHeadDim;
+     float* dst = out + row * kHeadDim;
+ #pragma unroll
+     for (int dt = 0; dt < kHeadDim / 8; dt++) {
+@@ -1426,7 +1476,7 @@
+ // Block per (token, 4 heads), 4 dims per thread: merge the key splits of the rows whose
+ // block was split, normalize, apply sigmoid(gate).
+ constexpr int kFaCombineHeads = 4;
+-__global__ void __launch_bounds__(kFaCombineHeads * kHeadDim / 4) attention_fa_combine_kernel(const float* qg, int T, int pos0,
++__global__ void __launch_bounds__(kFaCombineHeads * kHeadDim / 4) attention_fa_combine_kernel(const float* qg, int T, int pos0, int ldq,
+                                                                                     const float* part, float* out) {
+   const int t = blockIdx.x, p = pos0 + t;
+   if (fa_splits((p | (kFaQ - 1)) + 1) == 1) return;
+@@ -1446,7 +1496,7 @@
+     l += ml[2 * s + 1] * w;
+   }
+   const float inv = 1.f / l;
+-  const float4 gv = *reinterpret_cast<const float4*>(qg + row * (2 * kHeadDim) + kHeadDim + d);
++  const float4 gv = *reinterpret_cast<const float4*>(qg + int64_t(t) * ldq + (2 * h + 1) * kHeadDim + d);
+   float4 v;
+   v.x = acc.x * inv * (1.f / (1.f + expf(-gv.x)));
+   v.y = acc.y * inv * (1.f / (1.f + expf(-gv.y)));
+@@ -1836,10 +1886,11 @@
+     const LaneRows lr = lanes.lr.live();
+     const int z = lr.lane(t);
+     pos_dev = lanes.pos + z, tl = t - lr.first(z);
++    if (lanes.tree) tree = lanes.tree + z;
+   }
+   const int pos0 = *pos_dev;
+   pdl_wait();
+-  const int keys = pos0 + (tree ? tree->depth[t] : tl) + 1;
++  const int keys = pos0 + (tree ? tree->depth[tl] : tl) + 1;
+   const int per = chunk > 0 ? chunk : keys_per_split(keys, splits, min_keys);
+   const int used = min(splits, (keys + per - 1) / per);
+   float M = -INFINITY;
+@@ -1915,7 +1966,7 @@
+   return kv_type == KvType::NVFP4 && staged && attention_prefill_stage_on() ? 3 : 2;
+ }
+ 
+-void attention(const float* q, const float* qg, int T, int pos0, KvLayer kv, KvType kv_type,
++void attention_strided(const float* q, const float* qg, int ldq, int T, int pos0, KvLayer kv, KvType kv_type,
+                const int32_t* page_table, float* out, void* ws, size_t ws_bytes, cudaStream_t s, void* stage,
+                size_t stage_bytes) {
+   if (T == 0) return;
+@@ -1944,7 +1995,7 @@
+     const dim3 grid(unsigned(ceil_div(pos0 % kFaQ + T, kFaQ) * kFaSplits), kHeads / kFaHeads);
+     if (kv_type == KvType::BF16)
+       attention_fa_kernel<bf16><<<grid, kFaWarps * 32, kFaSmem, s>>>(
+-          q, qg, T, pos0, static_cast<const bf16*>(kv.k), static_cast<const bf16*>(kv.v), page_table, out, part);
++          q, qg, T, pos0, ldq, static_cast<const bf16*>(kv.k), static_cast<const bf16*>(kv.v), page_table, out, part);
+     else if (kv_type == KvType::NVFP4) {
+       // Q27_ATTN_FP8 (attention_prefill_mode; default 3 with a stage, else 2): 3 = Q K^T on the FP4 MMA with K
+       // from the cache, V staged in E4M3; 2 = the values rounded to E4M3 and the FP8 MMAs (staged when the
+@@ -1969,13 +2020,13 @@
+         const uint8_t* v8 = k8 + (first ? 0 : cap * kKvHeads * kHeadDim);
+         if (f8 == 3)
+           attention_fa_kernel<Fp4Kv, 3><<<grid, kFaWarps * 32, kFaSmemFp4Q4, s>>>(
+-              q, qg, T, pos0, kc, vc, page_table, out, part, v8, ident);
++              q, qg, T, pos0, ldq, kc, vc, page_table, out, part, v8, ident);
+         else
+-          attention_fa_kernel<uint8_t, 2><<<grid, kFaWarps * 32, kFaSmemF8[2], s>>>(q, qg, T, pos0, k8, v8, ident, out, part);
++          attention_fa_kernel<uint8_t, 2><<<grid, kFaWarps * 32, kFaSmemF8[2], s>>>(q, qg, T, pos0, ldq, k8, v8, ident, out, part);
+       } else if (f8 == 2)
+-        attention_fa_kernel<Fp4Kv, 2><<<grid, kFaWarps * 32, kFaSmemFp4F8, s>>>(q, qg, T, pos0, kc, vc, page_table, out, part);
++        attention_fa_kernel<Fp4Kv, 2><<<grid, kFaWarps * 32, kFaSmemFp4F8, s>>>(q, qg, T, pos0, ldq, kc, vc, page_table, out, part);
+       else
+-        attention_fa_kernel<Fp4Kv><<<grid, kFaWarps * 32, kFaSmemFp4, s>>>(q, qg, T, pos0, kc, vc, page_table, out, part);
++        attention_fa_kernel<Fp4Kv><<<grid, kFaWarps * 32, kFaSmemFp4, s>>>(q, qg, T, pos0, ldq, kc, vc, page_table, out, part);
+     }
+     else {
+       // FP8 MMAs (FP8 KV): Q27_ATTN_FP8 = 2 (Q K^T and P V, the default), 1 (P V) or 0 (BF16), read per call.
+@@ -1983,15 +2034,15 @@
+       const auto* kc = static_cast<const uint8_t*>(kv.k);
+       const auto* vc = static_cast<const uint8_t*>(kv.v);
+       if (f8 == 2)
+-        attention_fa_kernel<uint8_t, 2><<<grid, kFaWarps * 32, kFaSmemF8[2], s>>>(q, qg, T, pos0, kc, vc, page_table, out, part);
++        attention_fa_kernel<uint8_t, 2><<<grid, kFaWarps * 32, kFaSmemF8[2], s>>>(q, qg, T, pos0, ldq, kc, vc, page_table, out, part);
+       else if (f8 == 1)
+-        attention_fa_kernel<uint8_t, 1><<<grid, kFaWarps * 32, kFaSmemF8[1], s>>>(q, qg, T, pos0, kc, vc, page_table, out, part);
++        attention_fa_kernel<uint8_t, 1><<<grid, kFaWarps * 32, kFaSmemF8[1], s>>>(q, qg, T, pos0, ldq, kc, vc, page_table, out, part);
+       else
+-        attention_fa_kernel<uint8_t><<<grid, kFaWarps * 32, kFaSmemFp8, s>>>(q, qg, T, pos0, kc, vc, page_table, out, part);
++        attention_fa_kernel<uint8_t><<<grid, kFaWarps * 32, kFaSmemFp8, s>>>(q, qg, T, pos0, ldq, kc, vc, page_table, out, part);
+     }
+     Q27_CUDA(cudaGetLastError());
+     if (fa_splits(((pos0 + T - 1) | (kFaQ - 1)) + 1) > 1)
+-      attention_fa_combine_kernel<<<dim3(T, kHeads / kFaCombineHeads), kFaCombineHeads * kHeadDim / 4, 0, s>>>(qg, T, pos0, part, out);
++      attention_fa_combine_kernel<<<dim3(T, kHeads / kFaCombineHeads), kFaCombineHeads * kHeadDim / 4, 0, s>>>(qg, T, pos0, ldq, part, out);
+     Q27_CUDA(cudaGetLastError());
+     return;
+   }
+@@ -2003,7 +2054,7 @@
+       return true;
+     }();
+     (void)init;
+-    attention_kernel<bf16><<<grid, 256, kAttnSmem, s>>>(q, qg, T, pos0, static_cast<const bf16*>(kv.k),
++    attention_kernel<bf16><<<grid, 256, kAttnSmem, s>>>(q, qg, T, pos0, ldq, static_cast<const bf16*>(kv.k),
+                                                         static_cast<const bf16*>(kv.v), page_table, out);
+   } else {
+     static bool init = [] {
+@@ -2012,11 +2063,19 @@
+       return true;
+     }();
+     (void)init;
+-    attention_kernel<uint8_t><<<grid, 256, kAttnSmem, s>>>(q, qg, T, pos0, static_cast<const uint8_t*>(kv.k),
++    attention_kernel<uint8_t><<<grid, 256, kAttnSmem, s>>>(q, qg, T, pos0, ldq, static_cast<const uint8_t*>(kv.k),
+                                                            static_cast<const uint8_t*>(kv.v), page_table, out);
+   }
+   Q27_CUDA(cudaGetLastError());
+ }
++
++void attention(const float* q, const float* qg, int T, int pos0, KvLayer kv, KvType kv_type,
++               const int32_t* page_table, float* out, void* ws, size_t ws_bytes, cudaStream_t s, void* stage,
++               size_t stage_bytes) {
++  attention_strided(q, qg, 2 * kHeads * kHeadDim, T, pos0, kv, kv_type, page_table, out, ws, ws_bytes, s,
++                    stage, stage_bytes);
++}
++
+ 
+ }  // namespace q27
+ 
+@@ -2184,6 +2243,8 @@
+   if (!g_attn_sms) Q27_CUDA(cudaDeviceGetAttribute(&g_attn_sms, cudaDevAttrMultiProcessorCount, 0));
+   const int T = lanes.lr.max_rows();
+   Q27_CHECK(T <= kT8MaxT, "attention_decode_lanes: at most 16 rows per lane");
++  Q27_CHECK(!lanes.tree || ((T == 8 || T == 12 || T == 16) && kv_type == KvType::BF16),
++            "batched tree attention requires 8, 12, or 16 BF16 K/V rows");
+   const int splits = std::min(kDecodeMaxSplits, getenv("Q27_ATTN_TC_SPLITS") ? atoi(getenv("Q27_ATTN_TC_SPLITS"))
+                                                                               : std::max(1, g_attn_sms / kKvHeads));
+   const int64_t rows = int64_t(lanes.lr.total()) * kHeads;
+@@ -2194,6 +2255,10 @@
+   static bool init = [] {
+     Q27_CUDA(cudaFuncSetAttribute(attention_tc_kernel<bf16, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                   kTcSmemOf<bf16>));
++    Q27_CUDA(cudaFuncSetAttribute(attention_tc_kernel<bf16, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
++                                  kTcSmemOf<bf16>));
++    Q27_CUDA(cudaFuncSetAttribute(attention_tc_kernel<bf16, true, true, true>,
++                                  cudaFuncAttributeMaxDynamicSharedMemorySize, kTcSmemOf<bf16>));
+     Q27_CUDA(cudaFuncSetAttribute(attention_tc_kernel<uint8_t, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                   kTcSmemOf<uint8_t>));
+     Q27_CUDA(cudaFuncSetAttribute(attention_tc_kernel<Fp4Kv, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+@@ -2205,7 +2270,9 @@
+     return true;
+   }();
+   (void)init;
+-  const dim3 grid(kKvHeads, splits, lanes.n);
++  Q27_CHECK(!lanes.tree || splits > 1, "logical tree K/V requires at least two attention splits");
++  const int tail_blocks = lanes.tree ? 2 * (kTreePaths - 1) : 0;
++  const dim3 grid(kKvHeads, splits + tail_blocks, lanes.n);
+   if (tc_f8(kv_type)) {
+     const bool wide = tc8_warps(T) > kT8Grp;
+     const dim3 block8(tc8_warps(T) * 32 + (wide ? kT8Prod<true> : kTcProd));
+@@ -2226,11 +2293,23 @@
+                  static_cast<const uint8_t*>(kv.k), static_cast<const uint8_t*>(kv.v), lanes.page_table[0], splits,
+                  part, lanes);
+   } else {
++    const bool padded_tree = lanes.tree && kv_type == KvType::BF16 && T > kTcMaxT;
+     for (int z = 0; z < lanes.n; z++)
+-      Q27_CHECK(lanes.lr.rows(z) == T && T <= kTcMaxT, "attention_decode_lanes: lanes of different rows need FP8 MMAs");
+-    const int ntile = ceil_div(T * kGqa, 8);
++      Q27_CHECK((lanes.lr.rows(z) == T || padded_tree) && (T <= kTcMaxT || lanes.tree),
++                "attention_decode_lanes: incompatible lane widths for this kernel");
++    const int tile_rows = lanes.tree ? std::min(T, kTcMaxT) : T;
++    const int ntile = ceil_div(tile_rows * kGqa, 8);
+     const dim3 block((ntile <= 4 ? ntile : 4 + kTcGrpWarps) * 32 + kTcProd);
+-    if (kv_type == KvType::BF16)
++    if (lanes.tree && T > kTcMaxT) {
++      const dim3 wide_block(ceil_div(T * kGqa, 8) * 32 + kTcProd);
++      launch_pdl(attention_tc_kernel<bf16, true, true, true>, grid, wide_block, kTcSmemOf<bf16>, s, q, lanes.pos, T,
++                 static_cast<const bf16*>(kv.k), static_cast<const bf16*>(kv.v), lanes.page_table[0], splits, part,
++                 lanes, 0);
++    } else if (lanes.tree)
++      launch_pdl(attention_tc_kernel<bf16, true, true>, grid, block, kTcSmemOf<bf16>, s, q, lanes.pos, T,
++                 static_cast<const bf16*>(kv.k), static_cast<const bf16*>(kv.v), lanes.page_table[0], splits, part,
++                 lanes, 0);
++    else if (kv_type == KvType::BF16)
+       launch_pdl(attention_tc_kernel<bf16, true>, grid, block, kTcSmemOf<bf16>, s, q, lanes.pos, T,
+                  static_cast<const bf16*>(kv.k), static_cast<const bf16*>(kv.v), lanes.page_table[0], splits, part,
+                  lanes, 0);
+--- a/engine/src/capi.cc
++++ b/engine/src/capi.cc
+@@ -275,6 +275,53 @@
+   });
+ }
+ 
++int q27_packed_spec_start(void* m, const int32_t* ids, const int32_t* lengths, int n, int max_new,
++                          int32_t* first, int32_t* areas) {
++  return guard([&] { static_cast<Model*>(m)->packed_spec_start(ids, lengths, n, max_new, first, areas); });
++}
++
++int q27_packed_spec_start_stream(void* m, const int32_t* ids, const int32_t* lengths, int n, int max_new,
++                                 int32_t* first, int32_t* areas, int (*publish_first)(const int32_t*, int, void*), void* context) {
++  return guard([&] {
++    static_cast<Model*>(m)->packed_spec_start(ids, lengths, n, max_new, first, areas, publish_first, context);
++  });
++}
++
++int q27_packed_suffix_begin_stream(void* m, const int32_t* ids, const int32_t* lengths, int n,
++                                    int max_new, int prefix, int32_t* first, int32_t* areas,
++                                    int (*publish_first)(const int32_t*, int, void*), void* context) {
++  return guard([&] {
++    Q27_CHECK(prefix > 0 && publish_first, "packed suffix: missing prefix or first-token callback");
++    static_cast<Model*>(m)->packed_spec_start(ids, lengths, n, max_new, first, areas, publish_first, context, prefix);
++  });
++}
++
++int q27_shared_prefill_packed_suffix_stream(void* m, const int32_t* prefix_ids, int prefix,
++                                          const int32_t* ids, const int32_t* lengths, int n, int max_new,
++                                          int32_t* first, int32_t* areas,
++                                          int (*publish_first)(const int32_t*, int, void*), void* context) {
++  return guard([&] {
++    Q27_CHECK(prefix_ids && prefix > 0 && publish_first, "deferred shared prefix: missing prefix or callback");
++    auto* model = static_cast<Model*>(m);
++    int deferred[2]{};
++    const int done = model->prefill(prefix_ids, prefix, prefix, true, false, deferred);
++    Q27_CHECK(done == prefix && deferred[0] == prefix, "deferred shared prefix: expected a single complete chunk");
++    model->packed_spec_start(ids, lengths, n, max_new, first, areas, publish_first, context, prefix, deferred[1]);
++  });
++}
++
++int q27_greedy_suffix_begin_stream(void* m, const int32_t* ids, int n, int max_new,
++                                  int (*publish_first)(const int32_t*, int, void*), void* context) {
++  return guard([&] {
++    Q27_CHECK(publish_first && max_new > 0, "suffix begin: missing callback or output budget");
++    SpecSampling sampling{0.f, 0, 1.f, 0};
++    sampling.logprobs = -1;
++    sampling.stop[2] = -1;
++    sampling.ignore_eos = true;
++    static_cast<Model*>(m)->spec_begin(ids, n, sampling, 0, .5f, max_new, publish_first, context);
++  });
++}
++
+ int q27_spec_step(void* m, int32_t* out) {
+   int n = -1;
+   if (int rc = guard([&] { n = static_cast<Model*>(m)->spec_step(out); }); rc != 0) return rc;
+@@ -311,6 +358,12 @@
+ int q27_park_slots(void* m) { return static_cast<Model*>(m)->park_slots(); }
+ int q27_seq_park(void* m, int* area) {
+   return guard([&] { *area = static_cast<Model*>(m)->seq_park(); });
++}
++int q27_prefill_shared_prefix(void* m, const int32_t* ids, int n, int* done) {
++  return guard([&] { *done = static_cast<Model*>(m)->prefill(ids, n, n, true, false); });
++}
++int q27_seq_fork_prefix(void* m, int area) {
++  return guard([&] { static_cast<Model*>(m)->seq_fork_prefix(area); });
+ }
+ int q27_seq_unpark(void* m, int area) {
+   return guard([&] { static_cast<Model*>(m)->seq_unpark(area); });
+@@ -351,6 +404,24 @@
+ int q27_last_step_block(void* m) { return static_cast<Model*>(m)->last_step_block(); }
+ // Rows of lane z's block in the last q27_spec_step_lanes (0: no such lane).
+ int q27_last_lane_block(void* m, int z) { return static_cast<Model*>(m)->last_lane_block(z); }
++int q27_study_tail_graph(void* m, int32_t* out) {
++  return guard([&] { static_cast<Model*>(m)->study_tail_graph(out); });
++}
++int q27_study_packed_prefill_graph(void* m, int32_t* out) {
++  return guard([&] { static_cast<Model*>(m)->study_packed_prefill_graph(out); });
++}
++int q27_packed_spec_min_prompt() { return Model::packed_spec_min_prompt(); }
++int q27_study_shared_gdn_layer_calls(void* m, int32_t* out) {
++  return guard([&] { *out = static_cast<Model*>(m)->study_shared_gdn_layer_calls(); });
++}
++
++int q27_study_shared_prefix_trimmed_rows(void* m, int32_t* out) {
++  return guard([&] { *out = static_cast<Model*>(m)->study_shared_prefix_trimmed_rows(); });
++}
++
++int q27_study_packed_last_rows(void* m, int32_t* out) {
++  return guard([&] { static_cast<Model*>(m)->study_packed_last_rows(out); });
++}
+ int q27_last_lane_draft(void* m, int z) { return static_cast<Model*>(m)->last_lane_draft(z); }
+ // Tests of cut steps (Model::spec_set_draft_rows): the running sequence's single steps draft `rows` (0: as verified).
+ int q27_spec_set_draft_rows(void* m, int rows) {
+--- a/engine/src/draft.cc
++++ b/engine/src/draft.cc
+@@ -532,6 +532,24 @@
+     return;
+   }
+   Q27_CHECK(!rowmap, "draft append_ctx: rowmap needs a block's rows at most");
++  append_prompt_ctx(cap, rows, pos, pos_add, n_dev, scratch, scratch_bytes, s, nullptr, 0);
++}
++
++void Draft::append_packed_prompt(const bf16* cap, int rows, const DraftPromptLane* lanes, int nlanes,
++                                const int32_t* zero_pos, void* scratch, size_t scratch_bytes, cudaStream_t s) {
++  Q27_CHECK(cap && zero_pos && lanes && nlanes >= 2 && nlanes <= kMaxLanes &&
++            rows > 0 && rows <= max_ctx_rows_, "draft packed prompt: invalid rows");
++  for (int z = 0; z < nlanes; ++z) {
++    const auto& lane = lanes[z];
++    Q27_CHECK(lane.row >= 0 && lane.count > 0 && lane.count <= window_ &&
++              lane.row <= rows - lane.count && lane.ring_k && lane.ring_v, "draft packed prompt: invalid lane");
++  }
++  append_prompt_ctx(cap, rows, zero_pos, 0, nullptr, scratch, scratch_bytes, s, lanes, nlanes);
++}
++
++void Draft::append_prompt_ctx(const bf16* cap, int rows, const int32_t* pos, int pos_add, const int32_t* n_dev,
++                              void* scratch, size_t scratch_bytes, cudaStream_t s,
++                              const DraftPromptLane* lanes, int nlanes) {
+   // Prompt: BF16 GEMMs (gemm_bf16), quantized weights dequantized slice by slice into scratch.
+   auto big = [&](const DLinear& l, int r0, int n, const bf16* a, float* d, int ldd) {
+     if (!l.scale) {
+@@ -565,9 +583,19 @@
+   draft_norm(ctx_, hidden_norm_, rows, nullptr, ActOut{int(DraftQuant::kBf16), ctxb_, nullptr, nullptr}, nullptr, s);
+   for (int l = 0; l < kLayers; l++) {
+     const auto& L = layers_[l];
+-    big(L.qkv, kHeads * kHeadDim, 2 * kKvHeads * kHeadDim, ctxb_, kv_, 2 * kKvHeads * kHeadDim);
+-    draft_ctx_write(kv_, rows, L.k_norm, pos, pos_add, n_dev, ring_k_ + ring_bytes_ / 2 * l,
+-                    ring_v_ + ring_bytes_ / 2 * l, s, window_);
++    constexpr int kv_width = 2 * kKvHeads * kHeadDim;
++    big(L.qkv, kHeads * kHeadDim, kv_width, ctxb_, kv_, kv_width);
++    const size_t layer_offset = ring_bytes_ / 2 * l;
++    if (lanes) {
++      for (int i = 0; i < nlanes; ++i) {
++        const DraftPromptLane& lane = lanes[i];
++        draft_ctx_write(kv_ + size_t(lane.row) * kv_width, lane.count, L.k_norm, pos, 0, nullptr,
++                        lane.ring_k + layer_offset, lane.ring_v + layer_offset, s, window_);
++      }
++    } else {
++      draft_ctx_write(kv_, rows, L.k_norm, pos, pos_add, n_dev, ring_k_ + layer_offset,
++                      ring_v_ + layer_offset, s, window_);
++    }
+   }
+ }
+ 
+--- a/engine/src/draft.cu
++++ b/engine/src/draft.cu
+@@ -708,6 +708,115 @@
+   ring_v[idx] = __float2bfloat16(row[kKvHeads * kHeadDim + h * kHeadDim + d]);
+ }
+ 
++// Select a parent-closed tree of eight verifier rows from the DFlash2 lattice.
++// Keep at most four leaves so the existing recurrent verifier can reuse its path snapshots.
++__device__ void select_fixed_width_tree(const float* lattice, const int32_t* candidates, int32_t anchor,
++                                        SpecTree* tree, int32_t* output, int leaf_limit, int width, int profile) {
++  __shared__ float frontier[kLaneSlot][kSelK];
++  __shared__ float mass[kLaneSlot];
++  __shared__ int selected_parent, selected_candidate, leaves, reachable;
++  const int lane = threadIdx.x % 32;
++  if (lane == 0) {
++    tree->n = width;
++    tree->tok[0] = anchor;
++    output[0] = anchor;
++    tree->depth[0] = 0;
++    tree->path[0][0] = 0;
++    tree->cidx[0] = 0;
++    tree->ndraws[0] = 0;
++    leaves = 1;
++    reachable = 1 + leaf_limit * (kBlock - 1);
++    mass[0] = 1.0f;
++  }
++  __syncwarp();
++
++  for (int filled = 1; filled < width; ++filled) {
++    const int parent_added = filled - 1;
++    const int depth = tree->depth[parent_added];
++    if (depth + 1 < kBlock) {
++      const int previous = tree->cidx[parent_added];
++      const float score = lane < kSelK ? lattice[(depth * kSelK + previous) * kSelK + lane] : -INFINITY;
++      float maximum = score;
++      for (int offset = 16; offset > 0; offset /= 2)
++        maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, offset));
++      float delta = score - maximum;
++      if (profile == 1 && depth > 0) delta *= 0.80f;
++      if (profile == 2 && depth == 0) delta *= 1.1764706f;
++      const float weight = lane < kSelK ? expf(delta) : 0.0f;
++      float denominator = weight;
++      for (int offset = 16; offset > 0; offset /= 2)
++        denominator += __shfl_xor_sync(0xffffffffu, denominator, offset);
++      if (lane < kSelK) {
++        // A finite fallback keeps the tree valid if a tied shortlist was entirely masked.
++        const float conditional = denominator > 0.0f ? weight / denominator : 1.0f / kSelK;
++        const float parent_mass = profile == 2 && depth > 0 ? 0.78f * mass[parent_added] : mass[parent_added];
++        frontier[parent_added][lane] = parent_mass * conditional;
++      }
++    }
++    __syncwarp();
++    if (lane == 0) {
++      float best = -1.0f;
++      selected_parent = 0;
++      selected_candidate = 0;
++      for (int parent = 0; parent < filled; ++parent) {
++        if (tree->depth[parent] + 1 == kBlock) continue;
++        // Taking an interior branch gives up the portion of a new root branch above this parent.
++        if (tree->ndraws[parent] > 0 && (leaves == leaf_limit || reachable - tree->depth[parent] < width)) continue;
++        for (int candidate = 0; candidate < kSelK; ++candidate) {
++          const float probability = frontier[parent][candidate];
++          if (probability > best) {
++            best = probability;
++            selected_parent = parent;
++            selected_candidate = candidate;
++          }
++        }
++      }
++      const int parent = selected_parent;
++      const int candidate = selected_candidate;
++      const int parent_depth = tree->depth[parent];
++      const int token = candidates[parent_depth * kSelK + candidate];
++      tree->tok[filled] = token;
++      tree->depth[filled] = int8_t(parent_depth + 1);
++      tree->cidx[filled] = int8_t(candidate);
++      tree->ndraws[filled] = 0;
++      for (int p = 0; p <= parent_depth; ++p) tree->path[filled][p] = tree->path[parent][p];
++      tree->path[filled][parent_depth + 1] = int8_t(filled);
++      if (tree->ndraws[parent] > 0) {
++        ++leaves;
++        reachable -= parent_depth;
++      }
++      tree->draws[parent][tree->ndraws[parent]++] = int8_t(filled);
++      mass[filled] = frontier[parent][candidate];
++      frontier[parent][candidate] = -1.0f;
++      output[filled] = token;
++    }
++    __syncwarp();
++  }
++
++  if (lane == 0) {
++    tree->npaths = 0;
++    for (int row = 0; row < width; ++row) tree->owner[row] = -1;
++    for (int row = 0; row < width; ++row) {
++      if (tree->ndraws[row] != 0) continue;
++      const int path = tree->npaths++;
++      tree->leaf[path] = int8_t(row);
++      for (int depth = 0; depth <= tree->depth[row]; ++depth) {
++        const int node = tree->path[row][depth];
++        if (tree->owner[node] < 0) tree->owner[node] = int8_t(path);
++      }
++    }
++    tree->prepared_begin[0] = 0;
++    tree->prepared_parent[0] = -1;
++    for (int path = 1; path < tree->npaths; ++path) {
++      const int leaf = tree->leaf[path];
++      int begin = 1;
++      while (tree->owner[tree->path[leaf][begin]] != path) ++begin;
++      tree->prepared_begin[path] = int8_t(begin);
++      tree->prepared_parent[path] = tree->path[leaf][begin - 1];
++    }
++  }
++}
++
+ // Selector: CTA e computes the lattice row block score[e][p][c] (p over the previous position's
+ // candidates, or the anchor for e = 0); the last CTA to finish walks the path (warp 0).
+ // kBatch (P6-10): lane blockIdx.y with its candidates (the rows after its first, lanes.lr), anchor, sampling,
+@@ -727,8 +836,9 @@
+     const LaneRows lr = lanes.lr.live();
+     const int64_t r0 = lr.first(z) + 1;
+     cand_v += r0 * kSelK, cand_i += r0 * kSelK, hp += r0 * kSelRank;
+-    anchor += lr.first(z), ids_out += lr.first(z), rng += 2 * z;
++    anchor += lr.first(z), rng += 2 * z;
+     smp = lane_sel(lanes.smp, z);
++    ids_out += smp.tree_verify_rows ? lane_sel(lanes.verify_first, z) : lr.first(z);
+     choice.tree += z, choice.src += z;
+     lattice += int64_t(lr.pos0(z)) * kSelK * kSelK, counter += z;
+     nrows = lr.rows(z), nd = nrows - 1;
+@@ -787,6 +897,18 @@
+   __syncthreads();
+   if (!last || warp != 0) return;
+   __threadfence();
++  }
++  if constexpr (kBatch && !kPre) {
++    if (smp.paths > 1) {
++      select_fixed_width_tree(lattice, cand_i, *anchor, choice.tree, ids_out, smp.paths,
++                              smp.tree_verify_rows ? smp.tree_verify_rows : kBlock,
++                              smp.temperature <= 0.f ? lanes.greedy_rank_profile : 0);
++      if (lane == 0) {
++        *choice.src = 0;
++        *counter = 0;
++      }
++      return;
++    }
+   }
+   // Draft tree (warp 0): smp.paths walks through the lattice merged into a trie; lane 0 keeps the trie.
+   // Sampling: walk k draws position e from softmax(score / T) with its own uniform, so the draws made
+@@ -1399,8 +1521,12 @@
+                         const bf16* pred_cb, const bf16* succ_cb, const int32_t* anchor, const uint64_t* rng,
+                         int32_t* ids_out, DraftChoice choice, float* lattice, int32_t* counter, cudaStream_t s) {
+   for (int z = 0; z < sl.lr.n; z++) Q27_CHECK(sl.lr.rows(z) == kBlock, "draft_select_lanes: 8 rows per lane");
++  SelectLanes launch = sl;
++  const char* ranking = getenv("Q27_DFLASH_GREEDY_RANK_B4");
++  if (sl.lr.n == 4 && ranking && (*ranking == '1' || *ranking == '2'))
++    launch.greedy_rank_profile = *ranking - '0';
+   launch_pdl(select_kernel<true>, dim3(kDraft, sl.lr.n), dim3(256), 0, s, cand_v, cand_i, hp, pred_cb, succ_cb, anchor,
+-             sl.smp[0], rng, ids_out, choice, lattice, counter, Lookup{}, sl, kDraft);
++             sl.smp[0], rng, ids_out, choice, lattice, counter, Lookup{}, launch, kDraft);
+   Q27_CUDA(cudaGetLastError());
+ }
+ 
+--- a/engine/src/draft.h
++++ b/engine/src/draft.h
+@@ -90,6 +90,8 @@
+ struct SelectLanes {
+   SpecSampling smp[kMaxLanes] = {};
+   LaneRows lr;
++  int greedy_rank_profile = 0;
++  int verify_first[kMaxLanes] = {};
+ };
+ 
+ struct DraftLayer {
+@@ -101,6 +103,12 @@
+   DLinear o;                      // [5120][4096]
+   DLinear gate_up;                // gate | up [34816][5120]
+   DLinear down;                   // [5120][17408]
++};
++
++struct DraftPromptLane {
++  int row, count;
++  bf16* ring_k;
++  bf16* ring_v;
+ };
+ 
+ class Draft {
+@@ -130,6 +138,9 @@
+   void append_ctx(const bf16* cap, int rows, const int32_t* pos, int pos_add, const int32_t* n_dev, void* ws,
+                   size_t ws_bytes, void* scratch, size_t scratch_bytes, cudaStream_t s,
+                   const int32_t* rowmap = nullptr);
++  // Share the prompt projections, writing each sequence's context to its own ring.
++  void append_packed_prompt(const bf16* cap, int rows, const DraftPromptLane* lanes, int nlanes,
++                            const int32_t* zero_pos, void* scratch, size_t scratch_bytes, cudaStream_t s);
+   // Batched steps (P6-10): the draft blocks of lanes.n sequences at once (block_ids / ids_out: the lanes' rows packed,
+   // lanes.lr; DFlash2 8 rows each), each computed exactly as propose / append_ctx of that sequence alone with its
+   // rows (chains only).
+@@ -163,6 +174,9 @@
+   DraftChoice choice;
+ 
+  private:
++  void append_prompt_ctx(const bf16* cap, int rows, const int32_t* pos, int pos_add, const int32_t* n_dev,
++                         void* scratch, size_t scratch_bytes, cudaStream_t s,
++                         const DraftPromptLane* lanes, int nlanes);
+   std::unique_ptr<SafeTensors> ckpt_;
+   Pool& wpool_;
+   Pool& apool_;
+--- a/engine/src/gdn.cu
++++ b/engine/src/gdn.cu
+@@ -19,9 +19,16 @@
+ constexpr int kQ = kKHeads * kKDim;  // 2048: q (and k) channels of the conv output
+ 
+ // New conv state = the last 3 raw inputs of [state | qkv]. One thread per channel (in place).
+-__global__ void conv_state_kernel(const float* qkv, int ld, float* state, int T) {
++template <bool kPacked = false>
++__global__ void conv_state_kernel(const float* qkv, int ld, float* state, int T, const __grid_constant__ GdnPrefillLanes lanes) {
+   pdl_trigger();
+   pdl_wait();
++  if constexpr (kPacked) {
++    const auto lane = lanes.lane[blockIdx.y];
++    state = lane.conv;
++    T = lane.count;
++    qkv += size_t(lane.row) * ld;
++  }
+   int c = blockIdx.x * blockDim.x + threadIdx.x;
+   if (c >= kConvDim) return;
+   float* st = state + c * (kConvK - 1);
+@@ -93,13 +100,25 @@
+ // in the same order as the former separate conv and l2norm kernels: identical results); block y = 0 also
+ // computes g and beta. y >= 16: 256 v channels each.
+ constexpr int kPrepVBlocks = kVHeads * kVDim / 256;
++template <bool kPacked = false>
+ __global__ void __launch_bounds__(256) conv_norm_kernel(const float* qkv, int ld, const float* state, const bf16* w,
+                                                         float* q, float* k, float* v, const float* a, const float* b,
+                                                         const bf16* A_log, const bf16* dt_bias, float* g,
+-                                                        float* beta) {
++                                                        float* beta, const __grid_constant__ GdnPrefillLanes lanes) {
+   pdl_trigger();
+   pdl_wait();
+-  const int t = blockIdx.x, y = blockIdx.y, j = threadIdx.x;
++  int t = blockIdx.x;
++  int first = 0;
++  if constexpr (kPacked) {
++    int z = 0;
++    for (; z + 1 < lanes.n && t >= lanes.lane[z].row + lanes.lane[z].count; ++z) {}
++    const auto lane = lanes.lane[z];
++    first = lane.row;
++    t -= first;
++    state = lane.conv;
++    qkv += size_t(first) * ld;
++  }
++  const int y = blockIdx.y, j = threadIdx.x;
+   const int c = y < kKHeads ? (j < kKDim ? y * kKDim + j : kQ + y * kKDim + j - kKDim)
+                             : 2 * kQ + (y - kKHeads) * 256 + j;
+   float acc = 0.f;
+@@ -111,7 +130,7 @@
+   }
+   acc = acc / (1.f + expf(-acc));
+   if (y >= kKHeads) {
+-    v[int64_t(t) * (kVHeads * kVDim) + c - 2 * kQ] = acc;
++    v[int64_t(t + first) * (kVHeads * kVDim) + c - 2 * kQ] = acc;
+     return;
+   }
+   __shared__ float red[8];
+@@ -122,11 +141,11 @@
+   const float* r = red + (j < kKDim ? 0 : 4);
+   sq = r[0] + r[1] + r[2] + r[3];
+   if (j < kKDim)
+-    q[(int64_t(t) * kKHeads + y) * kKDim + j] = acc * rsqrtf(sq + 1e-6f) * rsqrtf(float(kKDim));
++    q[(int64_t(t + first) * kKHeads + y) * kKDim + j] = acc * rsqrtf(sq + 1e-6f) * rsqrtf(float(kKDim));
+   else
+-    k[(int64_t(t) * kKHeads + y) * kKDim + j - kKDim] = acc * rsqrtf(sq + 1e-6f);
++    k[(int64_t(t + first) * kKHeads + y) * kKDim + j - kKDim] = acc * rsqrtf(sq + 1e-6f);
+   if (y == 0 && j < kVHeads) {
+-    int64_t idx = int64_t(t) * kVHeads + j;
++    int64_t idx = int64_t(t + first) * kVHeads + j;
+     float x = a[idx] + __bfloat162float(dt_bias[j]);
+     float sp = x > 20.f ? x : log1pf(expf(x));
+     g[idx] = -expf(__bfloat162float(A_log[j])) * sp;
+@@ -202,6 +221,15 @@
+   bf16 *w, *m, *q, *k;  // [nc][48][64][128] (Q27_GDN_CHUNK=2: A, f16 [nc][48][64][64]), [nc][48][64][64], [nc][16][64][128] x 2
+   float* dec;           // [nc][48][kDecN][64]
+ };
++struct PackedChunkWork {
++  struct Lane {
++    int row, count, chunks;
++    ChunkWs ws;
++    float* state;
++  };
++  Lane lane[4]{};
++};
++
+ ChunkWs chunk_ws(void* ws, int nc) {
+   ChunkWs c;
+   c.w = static_cast<bf16*>(ws);
+@@ -221,13 +249,25 @@
+ // kFold (Q27_GDN_CHUNK=2): no v, and the solve gives A = (I + L)^-1 alone (f16, over ws.w), so that
+ // W = A diag(beta e^gamma) K and U = A diag(beta) V are never written: gdn_chunk2_kernel forms
+ // delta^T = (diag(beta) V - diag(beta e^gamma) K S)^T A^T itself (-110 MB of traffic per 2,048 tokens).
+-template <bool kFold>
++template <bool kFold, bool kPacked = false>
+ __global__ void __launch_bounds__(kChPrepThreads, kFold ? 2 : 1) gdn_chunk_prep_kernel(const float* __restrict__ q,
+                                                                         const float* __restrict__ k,
+                                                                         float* __restrict__ v, const float* g,
+-                                                                        const float* beta, int T, int off, ChunkWs ws) {
++                                                                        const float* beta, int T, int off, ChunkWs ws,
++                                                                        const __grid_constant__ PackedChunkWork packed) {
+   pdl_trigger();
+   pdl_wait();
++  if constexpr (kPacked) {
++    const auto lane = packed.lane[blockIdx.z];
++    if (int(blockIdx.x) >= lane.chunks) return;
++    T = lane.count;
++    ws = lane.ws;
++    q += size_t(lane.row) * kQ;
++    k += size_t(lane.row) * kQ;
++    v += size_t(lane.row) * kVHeads * kVDim;
++    g += size_t(lane.row) * kVHeads;
++    beta += size_t(lane.row) * kVHeads;
++  }
+   extern __shared__ __align__(128) uint8_t chp_smem[];
+   const uint32_t skq = uint32_t(__cvta_generic_to_shared(chp_smem)), sqq = skq + kChTile;  // bf16 k, q
+   const uint32_t sv = sqq + kChTile;                                // fp32 v [64][128]
+@@ -586,10 +626,20 @@
+ // gdn_chunk2_kernel (Q27_GDN_CHUNK=2, the default), the grid of gdn_chunk_kernel, with A from the kFold prep:
+ //   Y^T = S^T K^T,  X^T = V^T diag(beta) - Y^T diag(beta e^gamma),  delta^T = X^T A^T,
+ // then O^T and S^T as in gdn_chunk_kernel. The next chunk's Q, K, A, M and decays load during this one.
++template <bool kPacked = false>
+ __global__ void __launch_bounds__(kChWarps * 32, 1) gdn_chunk2_kernel(const float* v, int T, int off, int nc,
+-                                                                      ChunkWs ws, float* state, float* o) {
++                                                                      ChunkWs ws, float* state, float* o, const __grid_constant__ PackedChunkWork packed) {
+   pdl_trigger();
+   pdl_wait();
++  if constexpr (kPacked) {
++    const auto lane = packed.lane[blockIdx.z];
++    T = lane.count;
++    nc = lane.chunks;
++    ws = lane.ws;
++    state = lane.state;
++    v += size_t(lane.row) * kVHeads * kVDim;
++    o += size_t(lane.row) * kVHeads * kVDim;
++  }
+   extern __shared__ __align__(128) uint8_t chk_smem[];
+   const uint32_t s0 = uint32_t(__cvta_generic_to_shared(chk_smem));
+   const int h = blockIdx.x, kh = h / (kVHeads / kKHeads), tid = threadIdx.x;
+@@ -849,7 +899,18 @@
+   return acc / (1.f + expf(-acc));
+ }
+ 
+-template <bool kVerify, bool kTree, bool kBatch = false>
++// Evaluate an unchanged scalar transform either in preparation or in recurrence.
++__device__ __forceinline__ float gdn_decay(float a, float A, float dtb) {
++  float x = a + dtb;
++  float sp = x > 20.f ? x : log1pf(expf(x));
++  return expf(-expf(A) * sp);
++}
++
++__device__ __forceinline__ float gdn_beta(float b) {
++  return 1.f / (1.f + expf(-b));
++}
++
++template <bool kVerify, bool kTree, bool kBatch = false, bool kPrepared = false>
+ __global__ void __launch_bounds__(kPrepThreads) gdn_prep_kernel(const float* qkv, int ld, int T, float* conv_state,
+                                                                 const bf16* conv_w, const float* h, const bf16* wa,
+                                                                 const bf16* wb, PrepOut po, GdnSpec sp) {
+@@ -1010,7 +1071,15 @@
+         float sum = 0.f;
+ #pragma unroll
+         for (int w = 0; w < kPrepThreads / 32; w++) sum += red_ab[u][g][w];
+-        po.ab[int64_t(t0 + g) * 2 * kVHeads + n0 + u] = sum;
++        const int head = n0 + u;
++        if constexpr (kPrepared) {
++          if (head < kVHeads)
++            sum = gdn_decay(sum, __bfloat162float(sp.layer_a_log[head]),
++                            __bfloat162float(sp.layer_dt_bias[head]));
++          else
++            sum = gdn_beta(sum);
++        }
++        po.ab[int64_t(t0 + g) * 2 * kVHeads + head] = sum;
+       }
+       __syncthreads();
+     }
+@@ -1040,12 +1109,9 @@
+ constexpr int kRecRows = kKDim / 8;                // 16 rows per lane
+ constexpr int kRecCtaCols = kVDim / kRecSplit;     // 32
+ 
+-// Decay and beta of value head h from the raw a / b.
+ __device__ __forceinline__ void decay_beta(float a, float b, float A, float dtb, float& decay, float& beta) {
+-  float x = a + dtb;
+-  float sp = x > 20.f ? x : log1pf(expf(x));
+-  decay = expf(-expf(A) * sp);
+-  beta = 1.f / (1.f + expf(-b));
++  decay = gdn_decay(a, A, dtb);
++  beta = gdn_beta(b);
+ }
+ 
+ // One token of the gated delta rule on the lane's column: S *= decay; kv = S^T k, sq = S^T q;
+@@ -1095,7 +1161,8 @@
+ // of the previous step only), every CTA replays the previous verify's committed rows onto the
+ // committed state in registers and writes it to the other state buffer (other CTAs may still be
+ // reading `state`).
+-template <bool kVerify, bool kTree, bool kBatch = false>
++template <bool kVerify, bool kTree, bool kBatch = false, int kPathLimit = kTreePaths, bool kPrepared = false,
++          int kBatchTreeRows = 8>
+ __global__ void __launch_bounds__(kRecWarps * 32) gdn_rec_kernel(RecIn in, int T, const bf16* A_log,
+                                                                  const bf16* dt_bias, float* state, const float* z,
+                                                                  int ldz, const bf16* norm_w, float eps, float* out,
+@@ -1115,7 +1182,7 @@
+   }
+   namespace cg = cooperative_groups;
+   cg::cluster_group cluster = cg::this_cluster();
+-  constexpr int kRows = kTree ? kTreeMax : kSpecBlock;  // rows staged at once
++  constexpr int kRows = kTree ? (kBatch ? kBatchTreeRows : kTreeMax) : kSpecBlock;
+   const int h = blockIdx.x / kRecSplit, part = blockIdx.x % kRecSplit, kh = h / (kVHeads / kKHeads);
+   const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, j = lane % 8;
+   const int lcol = kRecCols * warp + lane / 8;  // the lane's column in the CTA
+@@ -1154,9 +1221,15 @@
+         if (jj < kRecCtaCols) sv[t][jj] = src.v[int64_t(r) * (kVHeads * kVDim) + h * kVDim + part * kRecCtaCols + jj];
+       }
+     }
+-    for (int t = tid; t < n; t += kRecWarps * 32)
+-      decay_beta(src.ab[rows[t] * 2 * kVHeads + h], src.ab[rows[t] * 2 * kVHeads + kVHeads + h], A, dtb, s_decay[t],
+-                 s_beta[t]);
++    for (int t = tid; t < n; t += kRecWarps * 32) {
++      const float* ab = src.ab + rows[t] * 2 * kVHeads;
++      if constexpr (kPrepared) {
++        s_decay[t] = ab[h];
++        s_beta[t] = ab[kVHeads + h];
++      } else {
++        decay_beta(ab[h], ab[kVHeads + h], A, dtb, s_decay[t], s_beta[t]);
++      }
++    }
+     __syncthreads();
+   };
+   int n = T;  // rows computed (the chain's rows / the tree's nodes), row t = s_rows[t]
+@@ -1211,22 +1284,27 @@
+     // Path k > 0 starts at its first own node (depth beg) from the state after its parent node par,
+     // which an earlier path computed: that path saves S into snap[k - 1] right after computing par.
+     const SpecTree* tree = sp.tree + ln;
+-    const int np = min(tree->npaths, kTreePaths);
+-    int par[kTreePaths], beg[kTreePaths];
+-#pragma unroll
+-    for (int k = 0; k < kTreePaths; k++) {
+-      par[k] = -1, beg[k] = 0;
+-      if (k > 0 && k < np) {
+-        const int leaf = tree->leaf[k], dl = tree->depth[leaf];
+-        int b = dl + 1;  // (a duplicate path owns no node: nothing to run)
+-        for (int d = dl; d >= 1; d--)
+-          if (tree->owner[tree->path[leaf][d]] == k) b = d;
+-        beg[k] = b, par[k] = b <= dl ? tree->path[leaf][b - 1] : -1;
+-      }
+-    }
+-    float snap[kTreePaths - 1][kRecRows];
+-#pragma unroll
+-    for (int k = 0; k < kTreePaths; k++) {
++    const int np = min(tree->npaths, kPathLimit);
++    int par[kPathLimit], beg[kPathLimit];
++#pragma unroll
++    for (int k = 0; k < kPathLimit; k++) {
++      if constexpr (kPrepared) {
++        par[k] = k < np ? tree->prepared_parent[k] : -1;
++        beg[k] = k < np ? tree->prepared_begin[k] : 0;
++      } else {
++        par[k] = -1, beg[k] = 0;
++        if (k > 0 && k < np) {
++          const int leaf = tree->leaf[k], dl = tree->depth[leaf];
++          int b = dl + 1;  // (a duplicate path owns no node: nothing to run)
++          for (int d = dl; d >= 1; d--)
++            if (tree->owner[tree->path[leaf][d]] == k) b = d;
++          beg[k] = b, par[k] = b <= dl ? tree->path[leaf][b - 1] : -1;
++        }
++      }
++    }
++    float snap[kPathLimit - 1][kRecRows];
++#pragma unroll
++    for (int k = 0; k < kPathLimit; k++) {
+       if (k >= np) break;
+       if (k > 0) {
+         if (par[k] < 0) continue;
+@@ -1239,7 +1317,7 @@
+         const float o = gdn_step(S, sk[t], sq[t], sv[t][lcol], s_decay[t], s_beta[t]);
+         if (j == 4) so[t][lcol] = o;
+ #pragma unroll
+-        for (int kk = 1; kk < kTreePaths; kk++)
++        for (int kk = 1; kk < kPathLimit; kk++)
+           if (kk > k && par[kk] == t) {
+ #pragma unroll
+             for (int i = 0; i < kRecRows; i++) snap[kk - 1][i] = S[i];
+@@ -1294,10 +1372,10 @@
+               const bf16* A_log, const bf16* dt_bias, int T, float* q, float* k, float* v, float* g, float* beta,
+               cudaStream_t s) {
+   if (T == 0) return;
+-  launch_pdl(conv_norm_kernel, dim3(T, kKHeads + kPrepVBlocks), dim3(256), 0, s, qkv, ld,
+-             static_cast<const float*>(conv_state), conv_w, q, k, v, a, b, A_log, dt_bias, g, beta);
++  launch_pdl(conv_norm_kernel<false>, dim3(T, kKHeads + kPrepVBlocks), dim3(256), 0, s, qkv, ld,
++             static_cast<const float*>(conv_state), conv_w, q, k, v, a, b, A_log, dt_bias, g, beta, GdnPrefillLanes{});
+   Q27_CUDA(cudaGetLastError());
+-  launch_pdl(conv_state_kernel, dim3((kConvDim + 255) / 256), dim3(256), 0, s, qkv, ld, conv_state, T);
++  launch_pdl(conv_state_kernel<false>, dim3((kConvDim + 255) / 256), dim3(256), 0, s, qkv, ld, conv_state, T, GdnPrefillLanes{});
+   Q27_CUDA(cudaGetLastError());
+ }
+ 
+@@ -1322,7 +1400,7 @@
+     Q27_CUDA(cudaFuncSetAttribute(gdn_chunk_prep_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kChPrep2Smem));
+ 
+     Q27_CUDA(cudaFuncSetAttribute(gdn_chunk_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kChSmem));
+-    Q27_CUDA(cudaFuncSetAttribute(gdn_chunk2_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kCh2Smem));
++    Q27_CUDA(cudaFuncSetAttribute(gdn_chunk2_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kCh2Smem));
+     return true;
+   }();
+   (void)init;
+@@ -1333,19 +1411,78 @@
+   const ChunkWs w = chunk_ws(ws, nc);
+   if (fold) {
+     launch_pdl(gdn_chunk_prep_kernel<true>, dim3(nc, kVHeads), dim3(kChPrepThreads), kChPrep2Smem, s, q, k, v, g, beta,
+-               T, off, w);
++               T, off, w, PackedChunkWork{});
+     Q27_CUDA(cudaGetLastError());
+-    launch_pdl(gdn_chunk2_kernel, dim3(kVHeads, kVDim / (16 * kChWarps)), dim3(kChWarps * 32), kCh2Smem, s,
+-               static_cast<const float*>(v), T, off, nc, w, state, o);
++    launch_pdl(gdn_chunk2_kernel<false>, dim3(kVHeads, kVDim / (16 * kChWarps)), dim3(kChWarps * 32), kCh2Smem, s,
++               static_cast<const float*>(v), T, off, nc, w, state, o, PackedChunkWork{});
+     Q27_CUDA(cudaGetLastError());
+     return;
+   }
+   launch_pdl(gdn_chunk_prep_kernel<false>, dim3(nc, kVHeads), dim3(kChPrepThreads), kChPrepSmem, s, q, k, v, g, beta,
+-             T, off, w);
++             T, off, w, PackedChunkWork{});
+   Q27_CUDA(cudaGetLastError());
+   launch_pdl(gdn_chunk_kernel, dim3(kVHeads, kVDim / (16 * kChWarps)), dim3(kChWarps * 32), kChSmem, s,
+              static_cast<const float*>(v), T, off, nc, w, state, o);
+   Q27_CUDA(cudaGetLastError());
++}
++
++bool gdn_packed_prefill(const float* qkv, int ld, const bf16* conv_w, const float* a, const float* b,
++                        const bf16* A_log, const bf16* dt_bias, int T, float* q, float* k, float* v,
++                        float* g, float* beta, float* o, void* ws, size_t ws_bytes,
++                        const GdnPrefillLanes& lanes, cudaStream_t s) {
++  const char* enabled = getenv("Q27_PACKED_GDN");
++  const char* chunk_mode = getenv("Q27_GDN_CHUNK");
++  const int mode = enabled ? atoi(enabled) : 0;
++  if ((mode != 1 && mode != 2) || (chunk_mode && atoi(chunk_mode) != 2)) return false;
++  Q27_CHECK(lanes.n >= 2 && lanes.n <= 4, "packed GDN: invalid lane count");
++  const size_t per_chunk = gdn_chunk_ws_bytes(kCh) / 2;  // 64 rows reserves two chunks (any position)
++  PackedChunkWork work;
++  int max_chunks = 0;
++  size_t used = 0;
++  for (int z = 0; z < lanes.n; ++z) {
++    const auto& lane = lanes.lane[z];
++    const int chunks = chunk_count(lane.count, 0);
++    const size_t bytes = size_t(chunks) * per_chunk;
++    if (bytes > ws_bytes - used) return false;
++    work.lane[z] = {lane.row, lane.count, chunks, chunk_ws(static_cast<char*>(ws) + used, chunks), lane.state};
++    used += bytes;
++    max_chunks = std::max(max_chunks, chunks);
++  }
++
++  static bool init = [] {
++    Q27_CUDA(cudaFuncSetAttribute(gdn_chunk_prep_kernel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
++                                 kChPrep2Smem));
++    Q27_CUDA(cudaFuncSetAttribute(gdn_chunk2_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kCh2Smem));
++    Q27_CUDA(cudaFuncSetAttribute(gdn_chunk2_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kCh2Smem));
++    return true;
++  }();
++  (void)init;
++  launch_pdl(conv_norm_kernel<true>, dim3(T, kKHeads + kPrepVBlocks), dim3(256), 0, s,
++             qkv, ld, static_cast<const float*>(nullptr), conv_w, q, k, v, a, b, A_log, dt_bias, g, beta, lanes);
++  Q27_CUDA(cudaGetLastError());
++  launch_pdl(conv_state_kernel<true>, dim3((kConvDim + 255) / 256, lanes.n), dim3(256), 0, s,
++             qkv, ld, static_cast<float*>(nullptr), 0, lanes);
++  Q27_CUDA(cudaGetLastError());
++  launch_pdl(gdn_chunk_prep_kernel<true, true>, dim3(max_chunks, kVHeads, lanes.n), dim3(kChPrepThreads), kChPrep2Smem, s,
++             q, k, v, g, beta, 0, 0, ChunkWs{}, work);
++  Q27_CUDA(cudaGetLastError());
++  if (mode == 2) {
++    // Share dense convolution and preparation. Keep the long recurrent CTAs
++    // on their original per-request schedule.
++    for (int z = 0; z < lanes.n; ++z) {
++      const auto& lane = work.lane[z];
++      const size_t base = size_t(lane.row) * kVHeads * kVDim;
++      launch_pdl(gdn_chunk2_kernel<false>, dim3(kVHeads, kVDim / (16 * kChWarps)), dim3(kChWarps * 32),
++                 kCh2Smem, s, static_cast<const float*>(v + base), lane.count, 0, lane.chunks,
++                 lane.ws, lane.state, o + base, PackedChunkWork{});
++      Q27_CUDA(cudaGetLastError());
++    }
++    return true;
++  }
++  launch_pdl(gdn_chunk2_kernel<true>, dim3(kVHeads, kVDim / (16 * kChWarps), lanes.n), dim3(kChWarps * 32),
++             kCh2Smem, s, static_cast<const float*>(v), 0, 0, 0, ChunkWs{}, static_cast<float*>(nullptr), o, work);
++  Q27_CUDA(cudaGetLastError());
++  return true;
+ }
+ 
+ void gdn_gated_norm(const float* o, const float* z, int ldz, const bf16* w, int T, float eps, float* out,
+@@ -1383,10 +1520,19 @@
+   // T = 0 (flush): one column of blocks that only replays the conv state.
+   // A chain (one path) needs no tree lookups: row t is at depth t.
+   if (sp.lanes > 0) {  // batched chain verify: T rows per lane (P6-10)
+-    Q27_CHECK(sp.paths <= 1 && sp.lanes <= kMaxLanes && sp.lr.n == sp.lanes && sp.prow0, "gdn_verify_prep: batched chains only");
++    Q27_CHECK(sp.lanes <= kMaxLanes && sp.lr.n == sp.lanes && sp.prow0, "gdn_verify_prep: invalid batched lane geometry");
+     T = T > 0 ? sp.lr.max_rows() : 0;  // (each lane runs its own rows)
+-    launch_pdl(gdn_prep_kernel<true, false, true>, dim3(prep_blocks<true>(T), sp.lanes), dim3(kPrepThreads), 0, s, qkv,
+-               ld, T, conv_state, conv_w, h, wa, wb, PrepOut{q, nullptr, nullptr, nullptr}, sp);
++    Q27_CHECK(sp.paths <= 1 || (sp.lr.max_rows() == 8 || sp.lr.max_rows() == 12 || sp.lr.max_rows() == 16),
++              "batched trees require 8, 12, or 16 rows");
++    if (sp.prepared_paths)
++      launch_pdl(gdn_prep_kernel<true, true, true, true>, dim3(prep_blocks<true>(T), sp.lanes), dim3(kPrepThreads), 0, s, qkv,
++                 ld, T, conv_state, conv_w, h, wa, wb, PrepOut{q, nullptr, nullptr, nullptr}, sp);
++    else if (sp.paths > 1)
++      launch_pdl(gdn_prep_kernel<true, true, true>, dim3(prep_blocks<true>(T), sp.lanes), dim3(kPrepThreads), 0, s, qkv,
++                 ld, T, conv_state, conv_w, h, wa, wb, PrepOut{q, nullptr, nullptr, nullptr}, sp);
++    else
++      launch_pdl(gdn_prep_kernel<true, false, true>, dim3(prep_blocks<true>(T), sp.lanes), dim3(kPrepThreads), 0, s, qkv,
++                 ld, T, conv_state, conv_w, h, wa, wb, PrepOut{q, nullptr, nullptr, nullptr}, sp);
+   } else if (sp.paths > 1)
+     launch_pdl(gdn_prep_kernel<true, true>, dim3(prep_blocks<true>(T)), dim3(kPrepThreads), 0, s, qkv, ld, T, conv_state, conv_w,
+                h, wa, wb, PrepOut{q, nullptr, nullptr, nullptr}, sp);
+@@ -1401,10 +1547,35 @@
+                 cudaStream_t s) {
+   Q27_CHECK(T <= kVerifyMaxT, "gdn_verify: T must be <= 32");
+   if (sp.lanes > 0) {
+-    Q27_CHECK(sp.paths <= 1 && sp.lanes <= kMaxLanes && sp.lr.n == sp.lanes && sp.prow0, "gdn_verify: batched chains only");
+-    launch_pdl_cluster(gdn_rec_kernel<true, false, true>, dim3(kVHeads * kRecSplit, sp.lanes), dim3(kRecWarps * 32), 0,
+-                       s, kRecSplit, RecIn{nullptr, q, nullptr, nullptr}, T, A_log, dt_bias, state, z, ldz, norm_w,
+-                       eps, out, q8, in_scale, sp);
++    Q27_CHECK(sp.lanes <= kMaxLanes && sp.lr.n == sp.lanes && sp.prow0, "gdn_verify: invalid batched lane geometry");
++    Q27_CHECK(sp.paths <= 1 || (sp.lr.max_rows() == 8 || sp.lr.max_rows() == 12 || sp.lr.max_rows() == 16),
++              "batched trees require 8, 12, or 16 rows");
++    if (sp.prepared_paths && sp.lr.max_rows() == 12)
++      launch_pdl_cluster(gdn_rec_kernel<true, true, true, kTreePaths, true, 12>,
++                         dim3(kVHeads * kRecSplit, sp.lanes), dim3(kRecWarps * 32), 0, s, kRecSplit,
++                         RecIn{nullptr, q, nullptr, nullptr}, T, A_log, dt_bias, state, z, ldz, norm_w,
++                         eps, out, q8, in_scale, sp);
++    else if (sp.prepared_paths && sp.lr.max_rows() == kLaneSlot)
++      launch_pdl_cluster(gdn_rec_kernel<true, true, true, kTreePaths, true, kLaneSlot>,
++                         dim3(kVHeads * kRecSplit, sp.lanes), dim3(kRecWarps * 32), 0, s, kRecSplit,
++                         RecIn{nullptr, q, nullptr, nullptr}, T, A_log, dt_bias, state, z, ldz, norm_w,
++                         eps, out, q8, in_scale, sp);
++    else if (sp.prepared_paths)
++      launch_pdl_cluster(gdn_rec_kernel<true, true, true, kTreePaths, true>, dim3(kVHeads * kRecSplit, sp.lanes), dim3(kRecWarps * 32), 0,
++                         s, kRecSplit, RecIn{nullptr, q, nullptr, nullptr}, T, A_log, dt_bias, state, z, ldz, norm_w,
++                         eps, out, q8, in_scale, sp);
++    else if (sp.paths == 2)
++      launch_pdl_cluster(gdn_rec_kernel<true, true, true, 2>, dim3(kVHeads * kRecSplit, sp.lanes), dim3(kRecWarps * 32), 0,
++                         s, kRecSplit, RecIn{nullptr, q, nullptr, nullptr}, T, A_log, dt_bias, state, z, ldz, norm_w,
++                         eps, out, q8, in_scale, sp);
++    else if (sp.paths > 1)
++      launch_pdl_cluster(gdn_rec_kernel<true, true, true>, dim3(kVHeads * kRecSplit, sp.lanes), dim3(kRecWarps * 32), 0,
++                         s, kRecSplit, RecIn{nullptr, q, nullptr, nullptr}, T, A_log, dt_bias, state, z, ldz, norm_w,
++                         eps, out, q8, in_scale, sp);
++    else
++      launch_pdl_cluster(gdn_rec_kernel<true, false, true>, dim3(kVHeads * kRecSplit, sp.lanes), dim3(kRecWarps * 32), 0,
++                         s, kRecSplit, RecIn{nullptr, q, nullptr, nullptr}, T, A_log, dt_bias, state, z, ldz, norm_w,
++                         eps, out, q8, in_scale, sp);
+   } else if (sp.paths > 1)
+     launch_pdl_cluster(gdn_rec_kernel<true, true>, dim3(kVHeads * kRecSplit), dim3(kRecWarps * 32), 0, s, kRecSplit,
+                        RecIn{nullptr, q, nullptr, nullptr}, T, A_log, dt_bias, state, z, ldz, norm_w, eps, out, q8,
+--- a/engine/src/gemm_mma.cu
++++ b/engine/src/gemm_mma.cu
+@@ -52,7 +52,7 @@
+ // NVFP4-quantized (the next GEMM's activations). (With gate and up stored apart, the tile took half of a gate
+ // and half of an up atom: 50% more B-scale bytes per stage, ~3% of the GEMM time.)
+ // kOutF32S: fp32 with per-row (activation) and per-column (weight) scales in place of alpha (gemm_fp8_scaled).
+-enum { kOutF32, kOutBf16, kOutGlu, kOutF32S };
++enum { kOutF32, kOutBf16, kOutGlu, kOutF32S, kOutF32Segments };
+ template <int kIn>
+ constexpr int kStageBytes = 2 * kTileBytes + (kIn == kInFp4 ? 2 * kSfBytes : 0);
+ 
+@@ -73,6 +73,7 @@
+   int gm;  // tile order: groups of gm M tiles, M fastest within a group (tile_mn)
+   const float* ascale;  // kOutF32S: [M]
+   const float* wscale;  // kOutF32S: [N]
++  AlphaSegments segments;  // only the segmented FP8 epilogue uses this
+ };
+ enum { kEpiStore, kEpiAdd, kEpiLoadC };
+ 
+@@ -425,6 +426,12 @@
+       // Four boxes (m16 tiles) of 16 rows x 32 columns of fp32 in turn: 128-byte rows, 16-byte piece c of row r at
+       // c ^ (r % 8).
+       constexpr bool kScaled = kOut == kOutF32S;
++      float alpha = p.alpha;
++      if constexpr (kOut == kOutF32Segments) {
++#pragma unroll
++        for (int i = 1; i < AlphaSegments::kMax; ++i)
++          if (i < p.segments.count && n0 >= p.segments.begin[i]) alpha = p.segments.alpha[i];
++      }
+       float2 ws[4];  // (kScaled: the weight scales of this thread's columns)
+       if constexpr (kScaled)
+ #pragma unroll
+@@ -443,7 +450,7 @@
+             if constexpr (kScaled) {  // (the roundings of skinny.cu's epilogue: acc * (wscale * ascale))
+               x = acc[mt][nt][2 * h] * __fmul_rn(ws[nt].x, as), y = acc[mt][nt][2 * h + 1] * __fmul_rn(ws[nt].y, as);
+             } else {
+-              x = p.alpha * acc[mt][nt][2 * h], y = p.alpha * acc[mt][nt][2 * h + 1];
++              x = alpha * acc[mt][nt][2 * h], y = alpha * acc[mt][nt][2 * h + 1];
+             }
+             if (p.epi == kEpiLoadC && row < p.M) {
+               const float2 c = *reinterpret_cast<const float2*>(p.c + int64_t(row) * p.N + n0 + wn + nt * 8 + 2 * t);
+@@ -463,7 +470,7 @@
+ template <int kStages, int kOut, int kIn>
+ __global__ void __launch_bounds__(kThreads) gemm_mma_kernel(const __grid_constant__ TmaDesc map_a,
+                                                             const __grid_constant__ TmaDesc map_b,
+-                                                            const __grid_constant__ TmaDesc map_d, MmaParams p) {
++                                                            const __grid_constant__ TmaDesc map_d, const __grid_constant__ MmaParams p) {
+   extern __shared__ uint8_t smem_raw[];
+   // (1 KiB alignment: the swizzle pattern follows the address bits)
+   const uint32_t base = (uint32_t(__cvta_generic_to_shared(smem_raw)) + 1023) & ~1023u;
+@@ -630,6 +637,19 @@
+   run<kOutF32, kInFp8>(a, b, {M, N, K, nullptr, nullptr, alpha, beta, c, d, nullptr}, s);
+ }
+ 
++void gemm_fp8_segments(int M, int N, int K, const uint8_t* a, const uint8_t* b,
++                       AlphaSegments scales, float* d, cudaStream_t s) {
++  Q27_CHECK(scales.count > 1 && scales.count <= AlphaSegments::kMax && scales.begin[0] == 0,
++            "FP8 segmented GEMM: invalid scales");
++  for (int segment = 1; segment < scales.count; ++segment)
++    Q27_CHECK(scales.begin[segment] > scales.begin[segment - 1] &&
++              scales.begin[segment] < N && scales.begin[segment] % kBN == 0,
++              "FP8 segmented GEMM: a scale boundary must align with an output tile");
++  MmaParams p{M, N, K, nullptr, nullptr, scales.alpha[0], 0.f, nullptr, d, nullptr};
++  p.segments = scales;
++  run<kOutF32Segments, kInFp8>(a, b, p, s);
++}
++
+ void gemm_fp8_scaled(int M, int N, int K, const uint8_t* a, const float* ascale, const uint8_t* b, const float* wscale,
+                      const float* c, float beta, float* d, cudaStream_t s) {
+   MmaParams p{M, N, K, nullptr, nullptr, 1.f, beta, c, d, nullptr};
+--- a/engine/src/kernels.h
++++ b/engine/src/kernels.h
+@@ -112,12 +112,15 @@
+   }
+ };
+ static_assert(offsetof(LaneRows, row0) == 4 && kMaxLanes + 1 <= 12, "LaneRows::live reads n and row0 as one int4");
++struct SpecTree;
++
+ struct SeqLanes {
+   int n = 0;                                   // lanes (0: an unbatched call)
+   const int32_t* pos = nullptr;                // [n] committed lengths
+   const int32_t* rope_delta = nullptr;         // [n] rotary delta of the images
+   const int32_t* page_table[kMaxLanes] = {};   // logical -> physical page of each lane
+   LaneRows lr;                                 // the rows of each lane
++  const SpecTree* tree = nullptr;               // optional one speculative tree per lane
+ };
+ 
+ // Quantized copy of an activation for the next GEMM (written by the op that produces it).
+@@ -256,6 +259,9 @@
+     return s;
+   }
+ };
++void gemm_fp8_segments(int M, int N, int K, const uint8_t* a, const uint8_t* b,
++                       AlphaSegments scales, float* d, cudaStream_t s);
++
+ // Same contract as gemm_fp4 / gemm_fp8 for M = 1..64 (N a multiple of 128). The workspace holds the
+ // split-K partials and per-tile counters; it must be zeroed once before the first call (the kernels
+ // leave the counters at zero).
+@@ -293,6 +299,20 @@
+ // q scaled by dk^-0.5, beta = sigmoid(b), g = -exp(A_log) * softplus(a + dt_bias).
+ // qkv [T][10240] raw projection output (rows ld floats apart); conv_state [10240][3] fp32 (oldest first),
+ // updated in place. Outputs: q, k [T][16][128], v [T][48][128], g, beta [T][48].
++struct GdnPrefillLanes {
++  struct Lane {
++    int row, count;
++    float* conv;
++    float* state;
++  };
++  int n = 0;
++  Lane lane[4]{};
++};
++bool gdn_packed_prefill(const float* qkv, int ld, const bf16* conv_w, const float* a, const float* b,
++                        const bf16* A_log, const bf16* dt_bias, int T, float* q, float* k, float* v,
++                        float* g, float* beta, float* o, void* ws, size_t ws_bytes,
++                        const GdnPrefillLanes& lanes, cudaStream_t s);
++
+ void gdn_prep(const float* qkv, int ld, float* conv_state, const bf16* conv_w, const float* a, const float* b,
+               const bf16* A_log, const bf16* dt_bias, int T, float* q, float* k, float* v, float* g, float* beta,
+               cudaStream_t s);
+@@ -336,6 +356,9 @@
+   const int32_t* sbuf;     // and writes the replayed state to the other (path CTAs may still be reading)
+   const SpecTree* tree;    // the current draft tree (rows: nodes)
+   int paths;               // tree paths launched (the tree's npaths is at most this)
++  bool prepared_paths = false;
++  const bf16* layer_a_log = nullptr;
++  const bf16* layer_dt_bias = nullptr;
+   // Batched chain verify (lanes > 0, P6-10): lane z's rows lr.first(z) .. (lr.rows(z) of them) in every row
+   // buffer (raw / k / v / ab included), its scalars at par + z, ncommit + z, cpath + kLaneSlot * z, tree + z,
+   // and its states lconv[z] / lst[z]. The previous verify's rows of the lane (the commit replayed now) start at
+@@ -387,6 +410,10 @@
+ void attention(const float* q, const float* qg, int T, int pos0, KvLayer kv, KvType kv_type,
+                const int32_t* page_table, float* out, void* ws, size_t ws_bytes, cudaStream_t s,
+                void* stage = nullptr, size_t stage_bytes = 0);
++void attention_strided(const float* q, const float* qg, int ldq, int T, int pos0, KvLayer kv, KvType kv_type,
++                       const int32_t* page_table, float* out, void* ws, size_t ws_bytes, cudaStream_t s,
++                       void* stage, size_t stage_bytes);
++
+ size_t attention_prefill_ws_bytes(int T);
+ size_t attention_prefill_stage_bytes(int keys, bool v_only);
+ bool attention_prefill_stage_on();
+--- a/engine/src/model.cc
++++ b/engine/src/model.cc
+@@ -1,6 +1,7 @@
+ #include "model.h"
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cmath>
+ #include <cstdarg>
+ #include <cstring>
+@@ -92,8 +93,15 @@
+          o_lk = 0, o_tree = 0, o_cpath = 0, o_sbuf = 0, o_kvl = 0, o_bud = 0;
+   // Lanes of a batched step (P6-10; MAX_SEQS with a draft model).
+   const int lanes = spec && opt.park_slots > 0 ? std::min(kMaxLanes, opt.park_slots + 1) : 1;
++  size_t o_shared_prefix_cap = 0;
++  const bool defer_shared = lanes > 1 && getenv("Q27_DEFER_PACKED_SHARED_DRAFT") && atoi(getenv("Q27_DEFER_PACKED_SHARED_DRAFT")) == 1;
++  const char* requested_tree_mode = getenv("Q27_BATCH_FIXED_WIDTH_TREE");
++  const int configured_tree_mode = requested_tree_mode ? atoi(requested_tree_mode) : 0;
++  const int configured_width = configured_tree_mode == 7 ? kLaneSlot : (configured_tree_mode >= 8 && configured_tree_mode <= 21) ? 12 : 0;
++  const int batch_capacity = configured_width && lanes > 1 ? std::min(kMaxBatchRows, lanes * configured_width)
++                                                            : batch_row_budget(lanes);
+   if (spec) {
+-    rep_rows_ = std::max(kVerifyMaxT, batch_row_budget(lanes));
++    rep_rows_ = std::max(kVerifyMaxT, batch_capacity);
+     o_rep = state_.add("gdn verify inputs", 2 * kGdnLayers * rep_rows_ * kRepTokenFloats * sizeof(float));
+     o_par = state_.add("spec parity", 4);
+     o_nc = state_.add("spec commit count", 4);
+@@ -137,8 +145,8 @@
+   size_t o_mpos = act_.add("mrope positions", Tc * 3 * 4);
+   size_t o_logits = f32("logits", L * kVocab);
+   size_t o_tki = act_.add("topk ids", L * 64 * 4), o_tkl = f32("topk logp", L * 64);
+-  size_t o_u = f32("uniform", 1), o_sm = act_.add("sampled", 4);
+-  const int lp_rows = spec ? std::max(kTreeMax, batch_row_budget(lanes)) : 1;  // (the verify rows, see o_tv)
++  size_t o_u = f32("uniform", 4), o_sm = act_.add("sampled", 4 * sizeof(int32_t));
++  const int lp_rows = spec ? std::max(kTreeMax, batch_capacity) : 1;  // (the verify rows, see o_tv)
+   size_t o_lpv = f32("logprobs top values", lp_rows * kMaxTopLogprobs);
+   size_t o_lpi = act_.add("logprobs top ids", size_t(lp_rows) * kMaxTopLogprobs * 4);
+   size_t o_sws = act_.add("skinny workspace", kSkinnyWsBytes);
+@@ -158,10 +166,12 @@
+     if (vis_ws_bytes_ > o_asf - o_x) o_vis = act_.add("vision workspace", vis_ws_bytes_);
+   }
+   if (spec) {
+-    const int vrows = std::max(kTreeMax, batch_row_budget(lanes));  // verify rows (a tree, or a batched step)
++    const int vrows = std::max(kTreeMax, batch_capacity);  // verify rows (a tree, or a batched step)
+     o_tv = act_.add("spec top-k values", size_t(vrows) * 64 * 4);
+     o_ti = act_.add("spec top-k ids", size_t(vrows) * 64 * 4);
+-    o_cap = act_.add("draft context features", size_t(Tc) * ddims::kCtxFeatures * kHidden * 2);
++    const size_t feature_bytes = size_t(Tc) * ddims::kCtxFeatures * kHidden * sizeof(bf16);
++    o_cap = act_.add("draft context features", feature_bytes);
++    if (defer_shared) o_shared_prefix_cap = act_.add("shared prefix draft context features", feature_bytes);
+     draft_ = std::make_unique<Draft>(opt.draft_dir, dev_weights_, act_, host_weights_, int(Tc), lanes);
+   }
+ 
+@@ -317,6 +327,7 @@
+     Q27_CUDA(cudaMemset(lk_best_, 0, 4));
+     tv_ = act_.at<float>(o_tv), ti_ = act_.at<int32_t>(o_ti);
+     cap_buf_ = act_.at<bf16>(o_cap);
++    if (defer_shared) shared_prefix_cap_ = act_.at<bf16>(o_shared_prefix_cap);
+     draft_->bind();
+     std::vector<int32_t> blk(kSpecBlock, ddims::kMaskId);
+     Q27_CUDA(cudaMemcpy(block_ids_, blk.data(), blk.size() * 4, cudaMemcpyHostToDevice));
+@@ -329,7 +340,7 @@
+     b_pos_ = sc, b_delta_ = sc + kMaxLanes, b_par_ = sc + 2 * kMaxLanes, b_nc_ = sc + 3 * kMaxLanes;
+     b_budget_ = sc + 4 * kMaxLanes, b_anchor_ = sc + 5 * kMaxLanes, b_prow0_ = sc + 6 * kMaxLanes;
+     b_ids_ = sc + 7 * kMaxLanes, b_blk_ = b_ids_ + kMaxBatchRows, b_cpath_ = b_blk_ + kMaxBatchRows;
+-    batch_rows_ = batch_row_budget(lanes);
++    batch_rows_ = batch_capacity;
+     b_pt_ = state_.at<int32_t>(o_bpt);
+     b_rng_ = state_.at<uint64_t>(o_brng);
+     b_tree_ = state_.at<SpecTree>(o_btree);
+@@ -396,6 +407,13 @@
+   lookup_.min_len = env_int("Q27_LOOKUP_MIN", 8);
+   lookup_.agree = env_int("Q27_LOOKUP_AGREE", 2);
+   spec_paths_ = std::clamp(env_int("Q27_SPEC_PATHS", 1), 1, kTreePaths);
++  batch_fixed_width_tree_ = std::clamp(env_int("Q27_BATCH_FIXED_WIDTH_TREE", 0), 0, 21);
++  batch_auto_verify_width_ = batch_fixed_width_tree_ == 9;
++  batch_verify_probe_policy_ = batch_fixed_width_tree_ >= 10 ? batch_fixed_width_tree_ : 0;
++  tail_graph_policy_ = std::clamp(env_int("Q27_B4_TAIL_GRAPH_POLICY", 0), 0, 2);
++  if (batch_auto_verify_width_ || batch_verify_probe_policy_) batch_fixed_width_tree_ = 4;
++  Q27_CHECK(!batch_fixed_width_tree_ || (draft_ && !draft_->dspine() && opt_.kv_type == KvType::BF16),
++            "fixed-width batch trees require DFlash2 and BF16 K/V");
+   // (trees: blocks of up to 8 rows; their walks' random numbers and rows are laid out for that)
+   if (draft_ && draft_->block() > ddims::kBlock) spec_paths_ = 1;
+   if (draft_ && draft_->dspine()) lookup_.on = 0;  // (the selector's lookup chains are DFlash2's 7 rows)
+@@ -415,6 +433,12 @@
+   batch_hyst_ = std::max(0.f, env_f("Q27_SPEC_ADAPT_HYST", 0.01f));
+   batch_cut_ = draft_ && draft_->dspine() && env_int("Q27_SPEC_CUT", 1) != 0;
+   dev_rows_ = env_int("Q27_BATCH_DEV_ROWS", 1) != 0;
++  packed_final_rows_mode_ = std::clamp(env_int("Q27_PACKED_FINAL_ROWS", 0), 0, 2);
++  trim_shared_prefix_ = env_int("Q27_TRIM_SHARED_PREFIX", 0) == 1;
++  join_shared_gdn_ = env_int("Q27_JOIN_SHARED_GDN", 0) == 1;
++  shared_suffix_graph_ = env_int("Q27_SHARED_SUFFIX_GRAPH", 0) == 1;
++  packed_first_head_batch_ = env_int("Q27_PACKED_FIRST_HEAD_BATCH", 0) != 0;
++  packed_draft_init_ = env_int("Q27_PACKED_DRAFT_INIT", 0) != 0;
+   // (fitted on recorded DSpine steps of 7 workloads, P3-39: [1, logit(c), entropy, log(1 + e), logit(c) log(1 + e)])
+   cut_cal_ = ConfCalib{{{0.300642f, 0.664243f, -0.350132f, -0.201407f, -0.015231f},
+                         {0.291596f, 0.479417f, -0.143337f, -0.351559f, 0.054301f}}};
+@@ -427,6 +451,8 @@
+   const char* prof = getenv("Q27_PROFILE");
+   prof_.on = prof && *prof && *prof != '0';
+   graphs_ = !getenv("Q27_NO_GRAPH") && !skinny_check_;
++  const char* packed_graph_option = getenv("Q27_PACKED_PREFILL_GRAPH");
++  packed_prefill_graph_ = graphs_ && !prof_.on && packed_graph_option && atoi(packed_graph_option) != 0;
+ }
+ 
+ Model::~Model() {
+@@ -440,6 +466,8 @@
+   for (auto& g : bgraphs_)
+     for (auto x : {g.exec, g.exec2})
+       if (x) cudaGraphExecDestroy(x);
++  for (auto& g : packed_prefill_graphs_)
++    if (g.exec) cudaGraphExecDestroy(g.exec);
+   if (spec_out_) cudaFreeHost(spec_out_);
+   if (mask_host_) cudaFreeHost(mask_host_);
+   if (mask_dev_) cudaFree(mask_dev_);
+@@ -519,6 +547,9 @@
+     for (auto x : {g.exec, g.exec2})
+       if (x) Q27_CUDA(cudaGraphExecDestroy(x));
+   bgraphs_.clear();
++  for (auto& g : packed_prefill_graphs_)
++    if (g.exec) Q27_CUDA(cudaGraphExecDestroy(g.exec));
++  packed_prefill_graphs_.clear();
+   graph_exec_ = nullptr;
+   spec_graph_ = nullptr;
+ }
+@@ -530,6 +561,7 @@
+ 
+ void Model::reset() {
+   batch_exit();
++  if (batch_auto_verify_width_ || batch_verify_probe_policy_) batch_fixed_width_tree_ = 4;
+   Q27_CUDA(cudaStreamSynchronize(s_));  // (drops a speculative step in flight)
+   spec_inflight_ = false;
+   par_host_ = 0;
+@@ -953,8 +985,17 @@
+                   norm_ab ? h_ : nullptr);
+   float *qkv = big1_, *z = big2_;
+   int ld = kConvDim, ldz = kVHeads * kVDim;
+-  if (fused(T)) {
+-    gemm_q("gdn qkvz", G.qkvz, T, big1_, false);
++  const char* projection_option = packed_prefill_ ? getenv("Q27_PACKED_FP8_PROJECTIONS") : nullptr;
++  const bool wide_pair = projection_option && (atoi(projection_option) & 1) &&
++                         G.qkvz.static8() && G.qkvz.f8.alpha.count > 1;
++  if (fused(T) || wide_pair) {
++    if (wide_pair) {
++      mark("gdn qkvz wide");
++      if (!skip("gemm") && !skip("gemm8"))
++        gemm_fp8_segments(T, G.qkvz.f8.out, G.qkvz.f8.in, aq_, G.qkvz.f8.w, G.qkvz.f8.alpha, big1_, s_);
++    } else {
++      gemm_q("gdn qkvz", G.qkvz, T, big1_, false);
++    }
+     z = big1_ + kConvDim;
+     ld = ldz = G.qkvz.out();
+   } else {
+@@ -963,7 +1004,11 @@
+   }
+   if (verify_) {
+     // (a batched verify: the lanes' blocks, each on its own state)
+-    const GdnSpec sp = batch_n_ ? gdn_spec_lanes(gi) : gdn_spec(gi);
++    GdnSpec sp = batch_n_ ? gdn_spec_lanes(gi) : gdn_spec(gi);
++    if (sp.prepared_paths) {
++      sp.layer_a_log = G.A_log;
++      sp.layer_dt_bias = G.dt_bias;
++    }
+     const int Tv = batch_n_ ? blr_.max_rows() : T;
+     mark("gdn prep");
+     if (!skip("gdn")) gdn_verify_prep(qkv, ld, Tv, conv, G.conv, h_, G.a, G.b, q_, sp, s_);
+@@ -992,14 +1037,44 @@
+   else
+     linear_bf16_pair(h_, G.a, G.b, T, kVHeads, kHidden, a_, b_, s_);
+   mark("gdn prep");
+-  gdn_prep(qkv, ld, conv, G.conv, a_, b_, G.A_log, G.dt_bias, T, q_, k_, v_, g_, beta_, s_);
+-  mark("gdn recurrent");
+-  // Chunks of 64 positions on tensor cores (Q27_GDN_CHUNK=0: token by token); workspace behind z.
+   static const bool chunked = !getenv("Q27_GDN_CHUNK") || atoi(getenv("Q27_GDN_CHUNK")) != 0;
+-  if (chunked)
+-    gdn_chunked(q_, k_, v_, g_, beta_, T, pos_, ssm, o_, big2_ + size_t(opt_.prefill_chunk) * kVHeads * kVDim, s_);
+-  else
+-    gdn_recurrent(q_, k_, v_, g_, beta_, T, ssm, o_, s_);
++  if (packed_prefill_) {
++    GdnPrefillLanes layout;
++    for (const auto& lane : *packed_prefill_)
++      layout.lane[layout.n++] = {lane.row, lane.count,
++          lane.conv + size_t(gi) * kConvDim * (kConvK - 1),
++          lane.ssm + size_t(gi) * kVHeads * kKDim * kVDim};
++    const bool shared_offset = pos_ > 0 && pos_ % kGdnChunk == 0 && join_shared_gdn_;
++    const bool joined = (pos_ == 0 || shared_offset) && gdn_packed_prefill(qkv, ld, G.conv, a_, b_, G.A_log, G.dt_bias, T, q_, k_, v_, g_, beta_, o_,
++        big2_ + size_t(opt_.prefill_chunk) * kVHeads * kVDim,
++        size_t(opt_.prefill_chunk) * (kInter - kVHeads * kVDim) * sizeof(float), layout, s_);
++    if (shared_offset && joined) ++shared_gdn_layer_calls_;
++    if (!joined) for (const auto& lane : *packed_prefill_) {
++      const size_t row = lane.row;
++      float* lane_q = q_ + row * kKHeads * kKDim;
++      float* lane_k = k_ + row * kKHeads * kKDim;
++      float* lane_v = v_ + row * kVHeads * kVDim;
++      float* lane_g = g_ + row * kVHeads;
++      float* lane_beta = beta_ + row * kVHeads;
++      float* lane_o = o_ + row * kVHeads * kVDim;
++      float* lane_state = lane.ssm + size_t(gi) * kVHeads * kKDim * kVDim;
++      float* lane_conv = lane.conv + size_t(gi) * kConvDim * (kConvK - 1);
++      gdn_prep(qkv + row * ld, ld, lane_conv, G.conv, a_ + row * kVHeads, b_ + row * kVHeads,
++               G.A_log, G.dt_bias, lane.count, lane_q, lane_k, lane_v, lane_g, lane_beta, s_);
++      if (chunked)
++        gdn_chunked(lane_q, lane_k, lane_v, lane_g, lane_beta, lane.count, pos_, lane_state, lane_o,
++                    big2_ + size_t(opt_.prefill_chunk) * kVHeads * kVDim, s_);
++      else
++        gdn_recurrent(lane_q, lane_k, lane_v, lane_g, lane_beta, lane.count, lane_state, lane_o, s_);
++    }
++  } else {
++    gdn_prep(qkv, ld, conv, G.conv, a_, b_, G.A_log, G.dt_bias, T, q_, k_, v_, g_, beta_, s_);
++    mark("gdn recurrent");
++    if (chunked)
++      gdn_chunked(q_, k_, v_, g_, beta_, T, pos_, ssm, o_, big2_ + size_t(opt_.prefill_chunk) * kVHeads * kVDim, s_);
++    else
++      gdn_recurrent(q_, k_, v_, g_, beta_, T, ssm, o_, s_);
++  }
+   mark("gdn gated norm");
+   if (!G.out.static8()) {  // fp32 in place, then NVFP4 / FP8 per token
+     gdn_gated_norm(o_, z, ldz, G.norm, T, kEps, o_, s_);
+@@ -1020,8 +1095,17 @@
+   // qg [T][24][512]: query | gate per head; k, v [T][4][256].
+   float *qg = big1_, *k = k_, *v = q_;  // (q_ is free in attention layers)
+   int ldq = kHeads * 2 * kHeadDim, ldkv = kKvHeads * kHeadDim;
+-  if (fused(T)) {
+-    gemm_q("attn qkv", A.qkv, T, big1_, false);
++  const char* projection_option = packed_prefill_ ? getenv("Q27_PACKED_FP8_PROJECTIONS") : nullptr;
++  const bool wide_qkv = projection_option && (atoi(projection_option) & 2) &&
++                        A.qkv.static8() && A.qkv.f8.alpha.count > 1;
++  if (fused(T) || wide_qkv) {
++    if (wide_qkv) {
++      mark("attn qkv wide");
++      if (!skip("gemm") && !skip("gemm8"))
++        gemm_fp8_segments(T, A.qkv.f8.out, A.qkv.f8.in, aq_, A.qkv.f8.w, A.qkv.f8.alpha, big1_, s_);
++    } else {
++      gemm_q("attn qkv", A.qkv, T, big1_, false);
++    }
+     k = big1_ + kHeads * 2 * kHeadDim;
+     v = k + kKvHeads * kHeadDim;
+     ldq = ldkv = A.qkv.out();
+@@ -1031,6 +1115,31 @@
+     gemm_q("attn v", A.v, T, q_, false);
+   }
+   if (batch_n_) {  // batched verify: each lane's rows on its own positions and pages
++    if (batch_fixed_width_tree_ == 1) {
++      // The single-lane tree kernels already use depth for RoPE and physical rows
++      // for scratch K/V. Give every lane its own scratch and retain the batched projections.
++      constexpr size_t workspace_bytes = kAttnDecodeWsBytes / 4;
++      for (int lane = 0; lane < batch_n_; ++lane) {
++        const int64_t first = blr_.first(lane);
++        const int rows = blr_.rows(lane);
++        const int64_t hidden = first * kHeads * kHeadDim;
++        const SpecTree* tree = b_tree_ + lane;
++        const int32_t* pages = bsl_.page_table[lane];
++        const int32_t* position = b_pos_ + lane;
++        float* query = v_ + hidden;
++        if (!skip("attn")) {
++          attn_prep(qg + first * ldq, ldq, k + first * ldkv, v + first * ldkv, ldkv,
++                    A.q_norm, A.k_norm, rows, position, kv, opt_.kv_type, pages,
++                    query, s_, tree, {b_delta_ + lane, nullptr});
++          attention_decode(query, qg + first * ldq, ldq, rows, position, kv, opt_.kv_type,
++                           pages, o_ + hidden, static_cast<char*>(attn_ws_) + lane * workspace_bytes,
++                           workspace_bytes, s_, A.o.static8() ? aq_ + hidden : nullptr, A.o.in_scale(), tree);
++        }
++      }
++      quant_in(A.o, o_, T, kHeads * kHeadDim);
++      gemm_q("attn o", A.o, T, x_, true);
++      return;
++    }
+     mark("attn prep");
+     if (!skip("attn")) attn_prep_lanes(qg, ldq, k, v, ldkv, A.q_norm, A.k_norm, bsl_, kv, opt_.kv_type, v_, s_);
+     mark("attn core");
+@@ -1041,11 +1150,50 @@
+     gemm_q("attn o", A.o, T, x_, true);
+     return;
+   }
++  if (packed_prefill_) {
++    const bool last_only = packed_final_rows_mode_ == 2 && packed_last_only(i);
++    if (i == kLayers - 1) packed_last_attn_rows_ = last_only ? int(packed_prefill_->size()) : T;
++    mark("attn packed lanes");
++    if (!skip("attn")) {
++      for (const auto& lane : *packed_prefill_) {
++        const size_t row = lane.row;
++        float* query = v_ + row * kHeads * kHeadDim;
++        attn_prep(qg + row * ldq, ldq, k + row * ldkv, v + row * ldkv, ldkv, A.q_norm, A.k_norm,
++                  lane.count, pos_dev_, kv, opt_.kv_type, lane.pages, query, s_, nullptr, {});
++        const int tail = last_only ? lane.count - 1 : 0;
++        const size_t out_row = row + tail;
++        attention_strided(query + size_t(tail) * kHeads * kHeadDim, qg + out_row * ldq, ldq,
++                  last_only ? 1 : lane.count, pos_ + tail, kv, opt_.kv_type, lane.pages,
++                  o_ + out_row * kHeads * kHeadDim, big2_, size_t(opt_.prefill_chunk) * kInter * 4, s_,
++                  fa_stage_, fa_stage_bytes_);
++      }
++      if (last_only) {
++        const int n = int(packed_prefill_->size());
++        gather_packed_ends(big2_, o_, kHeads * kHeadDim, false);
++        gather_packed_ends(h_, x_, kHidden, false);
++        if (A.o.static8())
++          quant_fp8(big2_, int64_t(n) * kHeads * kHeadDim, A.o.in_scale(), aq_, s_);
++        else
++          quant_in(A.o, big2_, n, kHeads * kHeadDim);
++        gemm_q("attn o", A.o, n, h_, true);
++        gather_packed_ends(x_, h_, kHidden, true);
++        return;
++      }
++      if (A.o.static8())
++        quant_fp8(o_, int64_t(T) * kHeads * kHeadDim, A.o.in_scale(), aq_, s_);
++      else
++        quant_in(A.o, o_, T, kHeads * kHeadDim);
++    }
++    gemm_q("attn o", A.o, T, x_, true);
++    return;
++  }
+   mark("attn prep");
+   const SpecTree* tree = verify_ && verify_paths_ > 1 ? tree_ : nullptr;  // (a chain: row t at depth t)
+   if (!skip("attn"))
+     attn_prep(qg, ldq, k, v, ldkv, A.q_norm, A.k_norm, T, pos_dev_, kv, opt_.kv_type, page_table_, v_, s_, tree,
+               {rope_delta_, mpos_on_ && !verify_ ? mpos_ : nullptr});
++  // K/V is already written. Shared-prefix prefill never reads the final hidden rows.
++  if (final_output_unused(i)) return;
+   mark("attn core");
+   if (skip("attn")) {
+   } else if (T <= kDecodeMaxT) {
+@@ -1066,14 +1214,14 @@
+   gemm_q("attn o", A.o, T, x_, true);
+ }
+ 
+-void Model::mlp(int i, int T) {
++void Model::mlp(int i, int T, float* rows) {
+   const auto& L = w_.layers[i];
+   if (L.mlp8) {
+-    mlp_fp8(L, T);
++    mlp_fp8(L, T, rows);
+     return;
+   }
+   mark("norm+quant");
+-  if (!skip("norm")) rmsnorm_quant(x_, L.post_norm, T, kEps, nullptr, q4(L.gate.in_scale), s_);
++  if (!skip("norm")) rmsnorm_quant(rows, L.post_norm, T, kEps, nullptr, q4(L.gate.in_scale), s_);
+   // gate_up is the interleaved gate | up with alpha 1 (Weights::fp4_glu): the silu step reads it as such and
+   // applies the gate's and the up's alphas.
+   const float ag = L.gate.alpha.alpha[0], au = L.up.alpha.alpha[0];
+@@ -1088,7 +1236,7 @@
+       gemm_fp4_glu(T, kInter, kHidden, aq_, asf_, L.gate_up.w, L.gate_up.sf, ag, au, L.down.in_scale, q, qsf, s_);
+     mark("mlp down");
+     if (!skip("gemm") && !skip("gemm4"))
+-      gemm_fp4(T, kHidden, kInter, q, qsf, L.down.w, L.down.sf, L.down.alpha.alpha[0], x_, 1.f, x_, s_);
++      gemm_fp4(T, kHidden, kInter, q, qsf, L.down.w, L.down.sf, L.down.alpha.alpha[0], rows, 1.f, rows, s_);
+     return;
+   }
+   if (mlp_bf16_ && T > kSkinnyMaxM && !fused(T)) {
+@@ -1107,15 +1255,15 @@
+     mark("mlp silu+quant");
+     if (!skip("silu")) silu_mul_quant_fp4_glu(big1_, T, kInter, ag, au, L.down.in_scale, aq_, asf_, s_);
+   }
+-  gemm_q("mlp down", L.down, T, x_, true);
++  gemm_q("mlp down", L.down, T, rows, true);
+ }
+ 
+ // An FP8 MLP (per-channel weight scales, activations quantized per token): gate | up as one GEMM on the skinny path
+ // (fp32 [T][2 I] in big1_, as the NVFP4 MLP's), gate and up apart into big1_ / big2_ otherwise; silu(gate) * up
+ // quantized per token for the down GEMM.
+-void Model::mlp_fp8(const LayerWeights& L, int T) {
++void Model::mlp_fp8(const LayerWeights& L, int T, float* rows) {
+   mark("norm+quant");
+-  if (!skip("norm")) rmsnorm_quant(x_, L.post_norm, T, kEps, nullptr, q8row(), s_);
++  if (!skip("norm")) rmsnorm_quant(rows, L.post_norm, T, kEps, nullptr, q8row(), s_);
+   const float *gate = big1_, *up = big2_;
+   int64_t ld = kInter;
+   if (T <= kSkinnyMaxM && skinny_) {
+@@ -1129,7 +1277,99 @@
+   }
+   mark("mlp silu+quant");
+   if (!skip("silu")) silu_mul_quant_fp8_rows(gate, up, ld, T, kInter, aq_, ascale_, s_);
+-  gemm_q("mlp down", L.down8, T, x_, true);
++  gemm_q("mlp down", L.down8, T, rows, true);
++}
++
++void Model::packed_target_forward(int rows) {
++  if (!packed_prefill_graph_ || (pos_ != 0 && !shared_suffix_graph_)) {
++    chunk(ids_, rows, false);
++    return;
++  }
++  const char* projection_option = getenv("Q27_PACKED_FP8_PROJECTIONS");
++  const int projection_flags = projection_option ? atoi(projection_option) : 0;
++  const auto& lanes = *packed_prefill_;
++  const auto same_lane = [](const PrefillLane& a, const PrefillLane& b) {
++    return a.row == b.row && a.count == b.count && a.pages == b.pages &&
++           a.ssm == b.ssm && a.conv == b.conv;
++  };
++  auto found = std::find_if(packed_prefill_graphs_.begin(), packed_prefill_graphs_.end(), [&](const auto& cached) {
++    return cached.projection_flags == projection_flags && cached.prefix_position == pos_ &&
++           std::equal(cached.lanes.begin(), cached.lanes.end(), lanes.begin(), lanes.end(), same_lane);
++  });
++  if (found == packed_prefill_graphs_.end()) {
++    if (packed_prefill_graphs_.size() >= size_t(kGraphCache)) {
++      auto lru = std::min_element(packed_prefill_graphs_.begin(), packed_prefill_graphs_.end(),
++                                  [](const auto& a, const auto& b) { return a.used < b.used; });
++      if (lru->exec) Q27_CUDA(cudaGraphExecDestroy(lru->exec));
++      packed_prefill_graphs_.erase(lru);
++    }
++    chunk(ids_, rows, false);
++    packed_prefill_graphs_.push_back({lanes, projection_flags, pos_, nullptr, 0, 0, 0, ++graph_clock_});
++    ++packed_prefill_graph_stats_[0];
++    return;
++  }
++
++  found->used = ++graph_clock_;
++  if (found->exec) {
++    packed_last_attn_rows_ = found->attention_rows;
++    packed_last_mlp_rows_ = found->mlp_rows;
++    shared_gdn_layer_calls_ += found->gdn_calls;
++    ++packed_prefill_graph_stats_[2];
++  } else {
++    cudaGraph_t graph = nullptr;
++    const int gdn_before = shared_gdn_layer_calls_;
++    Q27_CUDA(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal));
++    try {
++      chunk(ids_, rows, false);
++    } catch (...) {
++      const cudaError_t status = cudaStreamEndCapture(s_, &graph);
++      if (graph) cudaGraphDestroy(graph);
++      if (status != cudaErrorStreamCaptureInvalidated) throw;
++      (void)cudaGetLastError();
++      packed_prefill_graph_ = false;
++      ++packed_prefill_graph_stats_[3];
++      chunk(ids_, rows, false);
++      return;
++    }
++    const cudaError_t status = cudaStreamEndCapture(s_, &graph);
++    if (status == cudaErrorStreamCaptureInvalidated) {
++      if (graph) cudaGraphDestroy(graph);
++      (void)cudaGetLastError();
++      packed_prefill_graph_ = false;
++      ++packed_prefill_graph_stats_[3];
++      chunk(ids_, rows, false);
++      return;
++    }
++    Q27_CUDA(status);
++    const cudaError_t instantiated = cudaGraphInstantiate(&found->exec, graph, 0);
++    Q27_CUDA(cudaGraphDestroy(graph));
++    Q27_CUDA(instantiated);
++    found->attention_rows = packed_last_attn_rows_;
++    found->mlp_rows = packed_last_mlp_rows_;
++    found->gdn_calls = shared_gdn_layer_calls_ - gdn_before;
++    ++packed_prefill_graph_stats_[1];
++  }
++  Q27_CUDA(cudaGraphLaunch(found->exec, s_));
++}
++
++bool Model::final_output_unused(int layer) const {
++  return shared_prefix_only_ && layer == kLayers - 1 && !cap_for(kLayers);
++}
++
++bool Model::packed_last_only(int layer) const {
++  return packed_final_rows_mode_ && packed_prefill_ && layer == kLayers - 1 &&
++         !cap_for(kLayers) && !skip("attn");
++}
++
++void Model::gather_packed_ends(float* dst, const float* src, int columns, bool scatter) {
++  const size_t bytes = size_t(columns) * sizeof(float);
++  for (size_t z = 0; z < packed_prefill_->size(); ++z) {
++    const auto& lane = (*packed_prefill_)[z];
++    const size_t tail = size_t(lane.row + lane.count - 1) * columns;
++    const size_t compact = z * columns;
++    Q27_CUDA(cudaMemcpyAsync(dst + (scatter ? tail : compact), src + (scatter ? compact : tail),
++                             bytes, cudaMemcpyDeviceToDevice, s_));
++  }
+ }
+ 
+ void Model::chunk(const int32_t* ids_dev, int T, bool advance) {
+@@ -1141,7 +1381,19 @@
+       attn(i, T);
+     else
+       gdn(i, T);
+-    mlp(i, T);
++    if (final_output_unused(i)) {
++      shared_prefix_trimmed_rows_ += T;
++      continue;
++    }
++    if (packed_last_only(i)) {
++      const int n = int(packed_prefill_->size());
++      gather_packed_ends(h_, x_, kHidden, false);
++      mlp(i, n, h_);
++      gather_packed_ends(x_, h_, kHidden, true);
++      packed_last_mlp_rows_ = n;
++    } else {
++      mlp(i, T, x_);
++    }
+   }
+   if (advance) add_pos(pos_dev_, T, s_);  // the host pos_ is advanced by the caller (chunk may be captured in a graph)
+ }
+@@ -1355,17 +1607,27 @@
+   }
+ }
+ 
+-int Model::prefill(const int32_t* ids, int n, int budget, bool spec) {
++int Model::prefill(const int32_t* ids, int n, int budget, bool spec, bool keep_tail, int* shared_draft) {
++  Q27_CHECK(keep_tail || (spec && pos_ == 0 && n > 0 && n % kPageTokens == 0 && n == budget),
++            "prefill: complete shared prefix must be page aligned and start at position zero");
+   Q27_CHECK(!spec || draft_, "prefill: no draft model loaded");
+   spec_flush();
+-  cap_ = spec ? cap_buf_ : nullptr;
++  Q27_CHECK(!shared_draft || (shared_prefix_cap_ && !keep_tail && plan_.empty() && n <= opt_.prefill_chunk),
++            "shared draft deferral requires a single text prefix chunk");
++  cap_ = shared_draft ? shared_prefix_cap_ : (spec ? cap_buf_ : nullptr);
++  deferred_draft_tail_ = shared_draft;
++  shared_prefix_only_ = trim_shared_prefix_ && !keep_tail;
+   int done = 0;
+   try {
+-    done = prompt_chunks(ids, n, budget, true, nullptr);
++    done = prompt_chunks(ids, n, budget, keep_tail, nullptr);
+   } catch (...) {
++    shared_prefix_only_ = false;
++    deferred_draft_tail_ = nullptr;
+     cap_ = nullptr;
+     throw;
+   }
++  deferred_draft_tail_ = nullptr;
++  shared_prefix_only_ = false;
+   cap_ = nullptr;
+   return done;
+ }
+@@ -1395,8 +1657,13 @@
+           break;
+         }
+       const int skip = std::clamp(target - draft_->window() - pos_, 0, T);
+-      draft_->append_ctx(cap_ + size_t(skip) * ddims::kCtxFeatures * kHidden, T - skip, pos_dev_, skip - T, nullptr,
+-                         skinny_ws_, kSkinnyWsBytes, big1_, size_t(opt_.prefill_chunk) * kInter * 4, s_);
++      if (deferred_draft_tail_ && plan_.empty() && c0 + T == n) {
++        deferred_draft_tail_[0] = T;
++        deferred_draft_tail_[1] = skip;
++      } else {
++        draft_->append_ctx(cap_ + size_t(skip) * ddims::kCtxFeatures * kHidden, T - skip, pos_dev_, skip - T, nullptr,
++                           skinny_ws_, kSkinnyWsBytes, big1_, size_t(opt_.prefill_chunk) * kInter * 4, s_);
++      }
+     }
+     pos_ += T;
+     seq_ids_.insert(seq_ids_.end(), ids + c0, ids + c0 + T);
+@@ -1547,19 +1814,36 @@
+ }
+ 
+ int32_t Model::spec_begin(const int32_t* ids, int n, const SpecSampling& smp, uint64_t seed, float uniform,
+-                          int max_new) {
++                          int max_new, int (*publish_first)(const int32_t*, int, void*), void* callback_context) {
+   Q27_CHECK(draft_, "spec_begin: no draft model loaded");
+   spec_flush();
+   cap_ = cap_buf_;
++  int deferred[2]{};
++  if (publish_first && plan_.empty()) deferred_draft_tail_ = deferred;
+   int32_t first = 0;
+   try {
+     first = forward_sample(ids, n, smp.temperature, smp.top_k, smp.top_p, uniform, smp.min_p, smp.pen.presence,
+                            smp.pen.frequency, smp.logprobs, smp.masked, smp.biased);
+   } catch (...) {
++    deferred_draft_tail_ = nullptr;
+     cap_ = nullptr;
+     throw;
+   }
++  deferred_draft_tail_ = nullptr;
+   cap_ = nullptr;
++  if (publish_first)
++    Q27_CHECK(publish_first(&first, 1, callback_context) == 0, "spec_begin: first-token callback interrupted");
++  if (deferred[0] > 0) {
++    const int T = deferred[0], skip = deferred[1];
++    draft_->append_ctx(cap_buf_ + size_t(skip) * ddims::kCtxFeatures * kHidden, T - skip, pos_dev_, skip - T, nullptr,
++                       skinny_ws_, kSkinnyWsBytes, big1_, size_t(opt_.prefill_chunk) * kInter * 4, s_);
++  }
++  spec_begin_sampled(ids, n, smp, seed, max_new, first);
++  return first;
++}
++
++void Model::spec_begin_sampled(const int32_t* ids, int n, const SpecSampling& smp, uint64_t seed,
++                               int max_new, int32_t first) {
+   spec_last_ = first;
+   const uint64_t rng[2] = {seed, 0};
+   Q27_CUDA(cudaMemcpyAsync(rng_, rng, sizeof rng, cudaMemcpyHostToDevice, s_));
+@@ -1583,7 +1867,165 @@
+   spec_smp_.block = spec_smp_.block_next = spec_smp_.block_due = draft_->block();
+   spec_smp_.accept_ema = 0.5f * (adapt_up_ + adapt_down_);
+   spec_smp_.lane_rows = std::min(ddims::kBlock, draft_->block()), spec_smp_.lane_ema = 4.25f, spec_smp_.lane_seen = 0;
+-  return first;
++}
++
++int Model::packed_spec_min_prompt() { return std::max(kDecodeMaxT, kSkinnyMaxM) + 1; }
++
++void Model::packed_spec_start(const int32_t* ids, const int32_t* lengths, int n, int max_new,
++                              int32_t* first, int32_t* areas, int (*publish_first)(const int32_t*, int, void*),
++                              void* callback_context, int prefix, int shared_draft_skip) {
++  Q27_CHECK(ids && lengths && first && areas && draft_ && b_pt_ && n >= 2 && n <= 4 &&
++            n <= int(parked_.size()) + 1 && max_new >= 1, "packed prefill: invalid input");
++  Q27_CHECK(pos_ == prefix && prefix >= 0 &&
++            (prefix == 0 ? seq_pages_.empty() : prefix % kPageTokens == 0 && ring_valid_ && spec_last_ < 0) &&
++            plan_.empty() && mm_spans_.empty() &&
++            !batch_on_ && !verify_ && !cap_ &&
++            int(std::count_if(parked_.begin(), parked_.end(), [](const SeqState& st) { return !st.used; })) >= n - 1,
++            "packed prefill: need a vacant running sequence and enough free parking areas");
++  int total = 0;
++  for (int lane = 0; lane < n; ++lane) {
++    const int count = lengths[lane];
++    Q27_CHECK(count >= (prefix ? kPageTokens : packed_spec_min_prompt()) &&
++              count <= opt_.prefill_chunk - total && count <= max_pages_ * kPageTokens - max_new - prefix,
++              "packed prefill: unsupported prompt length");
++    total += count;
++  }
++  for (int row = 0; row < total; ++row)
++    Q27_CHECK(ids[row] >= 0 && ids[row] < kVocab, "packed prefill: need text token IDs");
++
++  std::vector<int> parking;
++  parking.reserve(n - 1);
++  try {
++    if (prefix) {
++      const int root = seq_park();
++      parking.push_back(root);
++      for (int lane = 2; lane < n; ++lane) {
++        seq_fork_prefix(root);
++        parking.push_back(seq_park());
++      }
++      seq_fork_prefix(root);
++    } else {
++      reset();
++      for (int lane = 1; lane < n; ++lane)
++        parking.push_back(seq_park());
++    }
++
++    std::vector<PrefillLane> lanes;
++    lanes.reserve(n);
++    ensure_pages(prefix + lengths[0]);
++    lanes.push_back({0, lengths[0], page_table_, ssm_, conv_});
++    for (int lane = 1; lane < n; ++lane) {
++      SeqState& st = parked_[parking[lane - 1]];
++      int32_t* pages = b_pt_ + size_t(lane) * max_pages_;
++      if (prefix) upload_pages(pages, st.pages.data(), st.pages.size());
++      ensure_pages_of(st.pages, pages, prefix + lengths[lane]);
++      const auto& previous = lanes.back();
++      lanes.push_back({previous.row + previous.count, lengths[lane], pages,
++                       reinterpret_cast<float*>(st.dev),
++                       reinterpret_cast<float*>(st.dev + ssm_bytes_)});
++    }
++
++    upload_ids(ids, total);
++    cap_ = cap_buf_;
++    packed_prefill_ = &lanes;
++    packed_last_attn_rows_ = packed_last_mlp_rows_ = total;
++    packed_target_forward(total);
++    packed_first_head_rows_ = packed_first_head_batch_ ? n : 1;
++    if (packed_first_head_batch_) {
++      gather_packed_ends(h_, x_, kHidden, false);
++      logits(h_, n);
++      sample(logits_, n, kVocab, 0.f, 0, 1.f, uniform_, sampled_, s_);
++      Q27_CUDA(cudaMemcpyAsync(first, sampled_, size_t(n) * sizeof(int32_t), cudaMemcpyDeviceToHost, s_));
++      Q27_CUDA(cudaStreamSynchronize(s_));
++    }
++    packed_prefill_ = nullptr;
++    cap_ = nullptr;
++    if (publish_first && packed_first_head_batch_)
++      Q27_CHECK(publish_first(first, n, callback_context) == 0, "packed prefill: first-token callback interrupted");
++
++    if (shared_draft_skip >= 0) {
++      Q27_CHECK(prefix > shared_draft_skip && shared_prefix_cap_ && publish_first && packed_first_head_batch_,
++                "shared draft deferral requires a published packed first token");
++      const size_t stride = size_t(ddims::kCtxFeatures) * kHidden;
++      draft_->append_ctx(shared_prefix_cap_ + size_t(shared_draft_skip) * stride, prefix - shared_draft_skip,
++                         pos_dev_, shared_draft_skip - prefix, nullptr, skinny_ws_, kSkinnyWsBytes,
++                         big1_, size_t(opt_.prefill_chunk) * kInter * 4, s_);
++      const size_t ring_bytes = draft_->ring_layers_bytes();
++      for (int area : parking) {
++        char* ring = parked_[area].dev + ssm_bytes_ + conv_bytes_;
++        Q27_CUDA(cudaMemcpyAsync(ring, draft_->ring_k(), ring_bytes, cudaMemcpyDeviceToDevice, s_));
++        Q27_CUDA(cudaMemcpyAsync(ring + ring_bytes, draft_->ring_v(), ring_bytes, cudaMemcpyDeviceToDevice, s_));
++      }
++    }
++    const bool packed_draft = !prefix && packed_draft_init_ && !draft_->dspine() &&
++                              std::all_of(lengths, lengths + n, [&](int length) {
++                                return length <= draft_->window();
++                              });
++    packed_draft_projection_groups_ = packed_draft ? 1 : n;
++    if (packed_draft) {
++      Q27_CHECK(pos_ == 0, "packed draft: expected the zero prefill position");
++      DraftPromptLane work[4]{};
++      work[0] = {lanes[0].row, lanes[0].count, static_cast<bf16*>(draft_->ring_k()),
++                 static_cast<bf16*>(draft_->ring_v())};
++      const size_t ring_bytes = draft_->ring_layers_bytes();
++      for (int z = 1; z < n; ++z) {
++        char* ring = parked_[parking[z - 1]].dev + ssm_bytes_ + conv_bytes_;
++        work[z] = {lanes[z].row, lanes[z].count, reinterpret_cast<bf16*>(ring),
++                   reinterpret_cast<bf16*>(ring + ring_bytes)};
++      }
++      draft_->append_packed_prompt(cap_buf_, total, work, n, pos_dev_,
++                                   big1_, size_t(opt_.prefill_chunk) * kInter * 4, s_);
++    }
++
++    pos_ = prefix + lengths[0];
++    seq_ids_.insert(seq_ids_.end(), ids, ids + lengths[0]);
++    Q27_CUDA(cudaMemcpyAsync(pos_dev_, &pos_, 4, cudaMemcpyHostToDevice, s_));
++    for (int lane = 1; lane < n; ++lane) {
++      SeqState& st = parked_[parking[lane - 1]];
++      st.pos = prefix + lanes[lane].count;
++      st.ids.insert(st.ids.end(), ids + lanes[lane].row, ids + lanes[lane].row + st.pos - prefix);
++    }
++
++    SpecSampling smp{0.f, 0, 1.f, 0};
++    smp.logprobs = -1;
++    smp.ignore_eos = true;
++    for (int lane = 0; lane < n; ++lane) {
++      if (lane > 0) {
++        areas[lane - 1] = parking[lane - 1];
++        seq_swap(areas[lane - 1]);
++      }
++      const auto& work = lanes[lane];
++      if (!packed_draft) {
++        const int skip_rows = std::max(work.count - draft_->window(), 0);
++        draft_->append_ctx(cap_buf_ + size_t(work.row + skip_rows) * ddims::kCtxFeatures * kHidden,
++                           work.count - skip_rows, pos_dev_, skip_rows - work.count, nullptr,
++                           skinny_ws_, kSkinnyWsBytes, big1_, size_t(opt_.prefill_chunk) * kInter * 4, s_);
++      }
++      ring_valid_ = true;
++      if (!packed_first_head_batch_) {
++        logits(x_ + size_t(work.row + work.count - 1) * kHidden, 1);
++        sample(logits_, 1, kVocab, 0.f, 0, 1.f, uniform_, sampled_, s_);
++        Q27_CUDA(cudaMemcpyAsync(first + lane, sampled_, 4, cudaMemcpyDeviceToHost, s_));
++        Q27_CUDA(cudaStreamSynchronize(s_));
++      }
++      spec_begin_sampled(ids + work.row, work.count, smp, 0, max_new, first[lane]);
++    }
++    areas[n - 1] = -1;
++    if (publish_first && !packed_first_head_batch_)
++      Q27_CHECK(publish_first(first, n, callback_context) == 0, "packed prefill: first-token callback interrupted");
++    if (batch_auto_verify_width_ && n == 4) {
++      const auto [shortest, longest] = std::minmax_element(lengths, lengths + n);
++      if (*longest <= *shortest + *shortest / 4) batch_fixed_width_tree_ = 8;
++    }
++    profile_collect();
++  } catch (...) {
++    packed_prefill_ = nullptr;
++    cap_ = nullptr;
++    for (int area : parking)
++      seq_drop(area);
++    reset();
++    throw;
++  }
+ }
+ 
+ // One step on the device: draft -> verify (8 rows, features captured) -> accept -> draft context ->
+@@ -2084,6 +2526,31 @@
+   return a;
+ }
+ 
++void Model::seq_fork_prefix(int a) {
++  Q27_CHECK(a >= 0 && a < int(parked_.size()) && parked_[a].used,
++            "seq_fork_prefix: no parked prefix");
++  Q27_CHECK(!batch_on_ && pos_ == 0 && seq_pages_.empty() && !spec_pending_,
++            "seq_fork_prefix: need an empty running sequence");
++  SeqState& st = parked_[a];
++  Q27_CHECK(st.pos > 0 && st.pos % kPageTokens == 0 &&
++                int(st.ids.size()) == st.pos && st.spec_last < 0 &&
++                st.ring_valid && st.plan.empty() && st.mm.empty(),
++            "seq_fork_prefix: need page-aligned text prefill with draft context");
++  const size_t filled_pages = st.pos / kPageTokens;
++  Q27_CHECK(st.pages.size() >= filled_pages, "seq_fork_prefix: incomplete prefix page table");
++  SeqState branch = st;
++  // Later appends can write the original's reserved tail pages. Share only
++  // complete immutable pages so each fork obtains its own writable suffix.
++  branch.pages.resize(filled_pages);
++  for (const Region& r : seq_regions(st.dev))
++    Q27_CUDA(cudaMemcpyAsync(r.dev, r.area, r.bytes, cudaMemcpyDeviceToDevice, s_));
++  Q27_CUDA(cudaMemcpyAsync(pen_, pen_counts(a), size_t(kVocab) * 4, cudaMemcpyDeviceToDevice, s_));
++  Q27_CUDA(cudaMemcpyAsync(bias_, bias_list(a), sizeof(BiasList), cudaMemcpyDeviceToDevice, s_));
++  seq_scalars(st.scalars, false);
++  for (int32_t page : branch.pages) pool_.ref(page);
++  seq_give(branch);
++}
++
+ void Model::seq_unpark(int a) {
+   Q27_CHECK(a >= 0 && a < int(parked_.size()) && parked_[a].used, "seq_unpark: no sequence in that area");
+   reset();  // (drops the running sequence, if any)
+@@ -2162,7 +2629,9 @@
+ 
+ GdnSpec Model::gdn_spec_lanes(int gi) const {
+   GdnSpec sp = gdn_spec(gi);  // (the replay buffers; lane z uses its rows, blr_)
+-  sp.par = b_par_, sp.ncommit = b_nc_, sp.cpath = b_cpath_, sp.tree = b_tree_, sp.paths = 1;
++  sp.par = b_par_, sp.ncommit = b_nc_, sp.cpath = b_cpath_, sp.tree = b_tree_;
++  sp.paths = batch_fixed_width_tree_ == 3 ? 2 : batch_fixed_width_tree_ ? kTreePaths : 1;
++  sp.prepared_paths = batch_fixed_width_tree_ == 4 || batch_fixed_width_tree_ >= 7;
+   sp.lanes = int(blanes_.size());
+   sp.lr = vrows(), sp.prow0 = b_prow0_;
+   for (int z = 0; z < sp.lanes; z++) {
+@@ -2183,6 +2652,7 @@
+   spec_flush();  // the running sequence: nothing pending, no step in flight
+   Q27_CHECK(n >= 1 && n <= max_lanes(), "spec_step_lanes: more lanes than MAX_SEQS");
+   Q27_CHECK(spec_paths_ == 1, "spec_step_lanes: chains only (Q27_SPEC_PATHS=1)");
++  Q27_CHECK(!batch_fixed_width_tree_ || n <= 4, "fixed-width batch trees support at most four lanes");
+   for (int z = 0; z < n; z++) {
+     const int a = lanes[z];
+     Q27_CHECK(a == -1 || (a >= 0 && a < int(parked_.size()) && parked_[a].used), "spec_step_lanes: no such sequence");
+@@ -2190,9 +2660,18 @@
+     Q27_CHECK(a >= 0 ? parked_[a].spec_last >= 0 : spec_last_ >= 0, "spec_step_lanes: the sequence is not decoding");
+   }
+   blanes_.assign(lanes, lanes + n);
++  if (batch_verify_probe_policy_) {
++    batch_width_round_ = 0;
++    batch_width_choice_ = 4;
++    std::fill_n(batch_width_tokens_, 2, 0);
++    std::fill_n(batch_width_seconds_, 2, 0.0);
++    std::fill_n(batch_lane_extra_, 4, 0);
++    batch_lane_wide_mask_ = 0;
++  }
+   cut_lam_ = 0.f;
+   bsl_ = SeqLanes{};
+   bsl_.n = n, bsl_.pos = b_pos_, bsl_.rope_delta = b_delta_;
++  if (batch_fixed_width_tree_ >= 2) bsl_.tree = b_tree_;
+   const size_t rb = draft_->ring_layers_bytes();
+   for (int z = 0; z < n; z++) {
+     const int a = lanes[z];
+@@ -2226,7 +2705,12 @@
+       pages = &st.pages;
+     }
+     if (!pages->empty()) upload_pages(pt, pages->data(), pages->size());
+-    smp.paths = 1;
++    if (batch_fixed_width_tree_) {
++      Q27_CHECK(smp.temperature <= 0.f && !smp.masked && !smp.penalized() && !smp.biased,
++                "fixed-width batch trees require unmodified greedy sampling");
++    }
++    smp.paths = batch_fixed_width_tree_ == 3 ? 2 : batch_fixed_width_tree_ ? kTreePaths : 1;
++    smp.tree_verify_rows = batch_fixed_width_tree_ == 7 ? kLaneSlot : batch_fixed_width_tree_ == 8 ? 12 : 0;
+     if (!smp.ignore_eos) std::copy(stop_, stop_ + 2, smp.stop);
+     smp.pen.counts = smp.penalized() ? pen_counts(a) : nullptr;
+     smp.bias = smp.biased ? bias_list(a) : nullptr;
+@@ -2319,7 +2803,11 @@
+   dl.n = n, dl.pos = b_pos_, dl.lr = dr;
+   SelectLanes sel;
+   sel.lr = dr;
+-  for (int z = 0; z < n; z++) dl.ring_k[z] = bring_k_[z], dl.ring_v[z] = bring_v_[z], sel.smp[z] = bacc_.smp[z];
++  for (int z = 0; z < n; ++z) {
++    dl.ring_k[z] = bring_k_[z], dl.ring_v[z] = bring_v_[z];
++    sel.smp[z] = bacc_.smp[z];
++    sel.verify_first[z] = blr_.first(z);
++  }
+   if (part != 2) {
+     mark("draft");
+     lane_blocks(dr, b_anchor_, ddims::kMaskId, b_blk_, b_ids_, s_);
+@@ -2333,11 +2821,12 @@
+     if (part == 1) return;
+   }
+   // (a cut step's graph runs any split of its shape: the cut is always in it)
+-  if ((cut_step_ && dev_rows_) || !(bdlr_ == blr_)) lane_cut(dr, vr, b_ids_, b_tree_, s_);
++  if (batch_fixed_width_tree_ < 7 && ((cut_step_ && dev_rows_) || !(bdlr_ == blr_)))
++    lane_cut(dr, vr, b_ids_, b_tree_, s_);
+   dl.lr = vr;  // (the context: the verify's rows)
+   const int W = blr_.total();
+   verify_ = true;
+-  verify_paths_ = 1;
++  verify_paths_ = batch_fixed_width_tree_ ? kTreePaths : 1;
+   cap_ = cap_buf_;
+   batch_n_ = n;
+   chunk(b_ids_, W, false);
+@@ -2374,6 +2863,11 @@
+   if (lp)
+     spec_logprobs(vr, logits_, kVocab, pen ? lpv_ : tv_, pen ? lpi_ : ti_, pen ? kMaxTopLogprobs : K, ln, b_tree_,
+                   b_cpath_, b_nc_, b_ids_, lp_dev_ + kLpLanes, b_par_, s_);
++  if (batch_fixed_width_tree_) {
++    for (int lane = 0; lane < n; ++lane)
++      kv_commit(kv_layers_dev_, kAttnLayers, opt_.kv_type, bsl_.page_table[lane], b_pos_ + lane,
++                b_nc_ + lane, b_cpath_ + lane * kLaneSlot, s_);
++  }
+   mark("draft context");
+   draft_->append_ctx_lanes(dl, cap_buf_, b_nc_, b_cpath_, skinny_ws_, kSkinnyWsBytes, s_);
+   spec_advance_lanes(vr, b_pos_, b_nc_, b_par_, b_rng_, b_budget_, b_prow0_, s_);
+@@ -2515,6 +3009,29 @@
+ void Model::batch_prepare(const int32_t* lanes, int n) {
+   Q27_CHECK(draft_ && max_lanes() > 1, "spec_step_lanes: batched steps need a draft model and MAX_SEQS > 1");
+   batch_enter(lanes, n);
++  if (batch_verify_probe_policy_) {
++    // Warm each graph, then use the chosen probe order for this cohort.
++    constexpr int warm[] = {4, 4, 8};
++    constexpr int forward[] = {4, 8, 4, 8, 4, 8};
++    constexpr int reverse[] = {8, 4, 8, 4, 8, 4};
++    constexpr int balanced[] = {4, 8, 8, 4, 4, 8};
++    constexpr int late[] = {8, 4, 4, 8};
++    const int round = batch_width_round_;
++    int mode = batch_width_choice_;
++    if (n != 4) mode = 4;
++    else if (batch_verify_probe_policy_ >= 14) mode = 8;
++    else if (round < 3) mode = warm[round];
++    else if (round < 9) {
++      const int* first = batch_verify_probe_policy_ == 10 ? forward
++                         : batch_verify_probe_policy_ == 11 ? reverse : balanced;
++      mode = first[round - 3];
++    } else if (batch_verify_probe_policy_ == 12 && round >= 14 && round < 18) {
++      mode = late[round - 14];
++    }
++    batch_fixed_width_tree_ = mode;
++    for (int z = 0; z < n; ++z)
++      bacc_.smp[z].tree_verify_rows = mode == 8 ? 12 : 0;
++  }
+   // Lanes of different rows need DSpine (DFlash2's blocks are 8) and the FP8-MMA verify; else every lane has 8.
+   const bool vary = draft_->dspine() && attention_lanes_vary(opt_.kv_type);
+   bvary_ = vary;
+@@ -2524,15 +3041,33 @@
+   } else {
+     batch_rows(n, w);
+   }
+-  blr_.set(n, w);
+-  bdlr_ = blr_;
+-  bsl_.lr = bacc_.lr = bacc_.clr = blr_;
++  bdlr_.set(n, w);
++  blr_ = bdlr_;
++  if (batch_fixed_width_tree_ >= 7) {
++    int verify[kMaxLanes];
++    unsigned wide_mask = 0;
++    if (n == 4) {
++      if (batch_verify_probe_policy_ == 16) wide_mask = 3;
++      if (batch_verify_probe_policy_ == 17) wide_mask = 12;
++      if (batch_verify_probe_policy_ == 18) wide_mask = (batch_width_round_ / 4) % 2 == 0 ? 3 : 12;
++      if (batch_verify_probe_policy_ >= 19) wide_mask = batch_lane_wide_mask_;
++    }
++    for (int z = 0; z < n; ++z) {
++      verify[z] = wide_mask ? ((wide_mask >> z) & 1 ? 16 : 8) : bacc_.smp[z].tree_verify_rows;
++      bacc_.smp[z].tree_verify_rows = verify[z];
++    }
++    blr_.set(n, verify);
++    Q27_CHECK(blr_.total() <= batch_rows_, "wide tree exceeds the verifier buffer capacity");
++  }
++  bsl_.lr = bacc_.lr = blr_;
++  bacc_.clr = bdlr_;
+   cut_step_ = false;
+   for (int z = 0; z < n; z++) {
+     bacc_.smp[z].block = w[z];
+     LaneRef r = lane_ref(z);
+-    Q27_CHECK(*r.pos + w[z] <= max_pages_ * kPageTokens, "sequence longer than max_tokens");
+-    ensure_pages_of(*r.pages, b_pt_ + size_t(z) * max_pages_, *r.pos + w[z]);
++    const int width = blr_.rows(z);
++    Q27_CHECK(*r.pos + width <= max_pages_ * kPageTokens, "sequence longer than max_tokens");
++    ensure_pages_of(*r.pages, b_pt_ + size_t(z) * max_pages_, *r.pos + width);
+   }
+ }
+ 
+@@ -2626,6 +3161,13 @@
+ 
+ void Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int32_t* counts) {
+   batch_prepare(lanes, n);
++  const bool b4_tail = max_lanes() == 4 && n < 4 && batch_verify_probe_policy_ >= 14;
++  using Clock = std::chrono::steady_clock;
++  const int round = batch_width_round_;
++  const bool late_probe = batch_verify_probe_policy_ == 12 && round >= 14 && round < 18;
++  const bool probe_width = batch_verify_probe_policy_ && batch_verify_probe_policy_ != 14 && n == 4 &&
++                           ((round >= 3 && round < 9) || late_probe);
++  const auto started = probe_width ? Clock::now() : Clock::time_point{};
+   static const char* trace = getenv("Q27_TRACE");  // debug timeline (build with -DQ27_TRACE)
+   if (trace) trace_step_begin(s_);
+   cudaGraphExec_t exec = nullptr;
+@@ -2647,17 +3189,26 @@
+     Q27_CHECK(b_drafted_, "spec_step_lanes: a step with masked lanes is drafted first (spec_draft_lanes)");
+     b_drafted_ = false;
+     if (batch_part(n, 2)) exec = batch_graph(n).exec2;
+-  } else if (!graphs_ || !bwarm_) {
++  } else if (!graphs_ || !bwarm_ || (b4_tail && tail_graph_policy_ == 2)) {
+     batch_body(n);
+     bwarm_ = true;
++    if (b4_tail) ++tail_graph_stats_[0];
+   } else {
+     BatchGraph& g = batch_graph(n);
+-    if (g.exec && !dev_rows_ && !(g.lr == blr_)) g.exec = capture([&] { batch_body(n); }, g.exec);  // (other rows: updated in place)
+-    if (!g.exec) g.exec = capture([&] { batch_body(n); });
+-    g.lr = blr_;
+-    stage_rows();
+-    exec = g.exec;
+-    Q27_CUDA(cudaGraphLaunch(exec, s_));
++    if (b4_tail && tail_graph_policy_ == 1 && !g.exec && !g.tail_observed) {
++      g.tail_observed = true;
++      batch_body(n);
++      ++tail_graph_stats_[0];
++    } else {
++      const bool recapture = g.exec && !dev_rows_ && !(g.lr == blr_);
++      if (b4_tail) ++tail_graph_stats_[(!g.exec || recapture) ? 1 : 2];
++      if (recapture) g.exec = capture([&] { batch_body(n); }, g.exec);
++      if (!g.exec) g.exec = capture([&] { batch_body(n); });
++      g.lr = blr_;
++      stage_rows();
++      exec = g.exec;
++      Q27_CUDA(cudaGraphLaunch(exec, s_));
++    }
+   }
+   Q27_CUDA(cudaStreamSynchronize(s_));
+   profile_collect(exec != nullptr || graphed);
+@@ -2695,6 +3246,50 @@
+     const float lam0 = cut_lam_ > 0.f ? cut_lam_ : 4.25f * float(n) / verify_ms(n, 8 * n);
+     cut_lam_ = lam0 + (float(got) / ms - lam0) / 32.f;
+   }
++  if (probe_width) {
++    const int arm = batch_fixed_width_tree_ == 8;
++    batch_width_tokens_[arm] += got;
++    batch_width_seconds_[arm] += std::chrono::duration<double>(Clock::now() - started).count();
++    if (round == 8 || round == 17) {
++      const bool wider_wins = batch_width_tokens_[1] * batch_width_seconds_[0] >
++                              1.01 * batch_width_tokens_[0] * batch_width_seconds_[1];
++      batch_width_choice_ = wider_wins ? 8 : 4;
++      std::fill_n(batch_width_tokens_, 2, 0);
++      std::fill_n(batch_width_seconds_, 2, 0.0);
++    }
++  }
++  if (batch_verify_probe_policy_ == 19 && n == 4 && round < 6) {
++    // Give extra rows to requests whose accepted paths used the added nodes during the uniform rounds.
++    int32_t paths[4 * kLaneSlot];
++    Q27_CUDA(cudaMemcpyAsync(paths, b_cpath_, sizeof(paths), cudaMemcpyDeviceToHost, s_));
++    Q27_CUDA(cudaStreamSynchronize(s_));
++    for (int z = 0; z < 4; ++z) {
++      const int32_t* path = paths + z * kLaneSlot;
++      batch_lane_extra_[z] += std::count_if(path, path + counts[z], [](int row) { return row >= 8; });
++    }
++    if (round == 5) {
++      int ranking[] = {0, 1, 2, 3};
++      std::stable_sort(ranking, ranking + 4, [&](int a, int b) {
++        return batch_lane_extra_[a] > batch_lane_extra_[b];
++      });
++      const int total = std::accumulate(batch_lane_extra_, batch_lane_extra_ + 4, 0);
++      const int top = batch_lane_extra_[ranking[0]] + batch_lane_extra_[ranking[1]];
++      if (total >= 3 && 4 * top >= 3 * total)
++        batch_lane_wide_mask_ = (1u << ranking[0]) | (1u << ranking[1]);
++    }
++  }
++  if (batch_verify_probe_policy_ >= 20 && n == 4 &&
++      (round == 5 || (batch_verify_probe_policy_ == 21 && round > 5 && (round - 5) % 4 == 0))) {
++    int32_t remaining[4];
++    Q27_CUDA(cudaMemcpyAsync(remaining, b_budget_, sizeof(remaining), cudaMemcpyDeviceToHost, s_));
++    Q27_CUDA(cudaStreamSynchronize(s_));
++    int ranking[] = {0, 1, 2, 3};
++    std::stable_sort(ranking, ranking + 4, [&](int a, int b) { return remaining[a] > remaining[b]; });
++    batch_lane_wide_mask_ = remaining[ranking[1]] > remaining[ranking[2]]
++                           ? (1u << ranking[0]) | (1u << ranking[1]) : 0;
++  }
++  if (batch_verify_probe_policy_ && n == 4 && (round < 18 || batch_verify_probe_policy_ >= 16))
++    ++batch_width_round_;
+   bpar_ ^= 1;
+   bstep_++;
+ }
+--- a/engine/src/model.h
++++ b/engine/src/model.h
+@@ -93,7 +93,8 @@
+   // max_new > 0: the steps output at most max_new tokens in all (with the first one), so the sequence
+   // never holds tokens past the caller's limit (the prefix cache checkpoints it at the end).
+   int32_t spec_begin(const int32_t* ids, int n, const SpecSampling& smp, uint64_t seed, float uniform,
+-                     int max_new = 0);
++                     int max_new = 0, int (*publish_first)(const int32_t*, int, void*) = nullptr,
++                     void* callback_context = nullptr);
+   // ahead (default): launch the next step before returning this one (Q27_SPEC_PIPELINE); false when
+   // the caller will not continue right away (another sequence runs next), so no step is wasted.
+   int spec_step(int32_t* out, bool ahead = true);
+@@ -124,6 +125,14 @@
+   int last_step_block() const { return last_block_; }  // rows of the block the last spec_step returned (adaptive width)
+   // Rows of lane z's block in the last spec_step_lanes / spec_draft_lanes.
+   int last_lane_block(int z) const { return z >= 0 && z < blr_.n ? blr_.rows(z) : 0; }
++  static int packed_spec_min_prompt();
++  void study_tail_graph(int32_t* out) const {
++    for (int i = 0; i < 3; ++i) out[i] = tail_graph_stats_[i];
++  }
++  void study_packed_prefill_graph(int32_t* out) const {
++    for (int i = 0; i < 4; ++i) out[i] = packed_prefill_graph_stats_[i];
++  }
++  void study_packed_last_rows(int32_t* out) const { out[0] = packed_last_attn_rows_; out[1] = packed_last_mlp_rows_; out[2] = packed_first_head_rows_; out[3] = packed_draft_projection_groups_; }
+   int last_lane_draft(int z) const { return z >= 0 && z < bdlr_.n ? bdlr_.rows(z) : 0; }  // (its draft rows)
+   // Counters since the last call: verify steps, steps that used the lookup chain, tokens produced.
+   void spec_stats(int64_t* out);
+@@ -159,7 +168,12 @@
+   // prefill chunk is left, stopping after at least `budget` tokens, and returns the tokens run. The rest
+   // then goes to forward_sample / spec_begin with the same chunk cuts as one call over all of it.
+   // spec: the caller continues with spec_begin (the draft's context is filled the same way).
+-  int prefill(const int32_t* ids, int n, int budget, bool spec);
++  int prefill(const int32_t* ids, int n, int budget, bool spec, bool keep_tail = true, int* shared_draft = nullptr);
++
++  // Development entry point for independent, single-chunk, greedy text prompts.
++  void packed_spec_start(const int32_t* ids, const int32_t* lengths, int n, int max_new,
++                         int32_t* first, int32_t* areas, int (*publish_first)(const int32_t*, int, void*) = nullptr,
++                         void* callback_context = nullptr, int prefix = 0, int shared_draft_skip = -1);
+ 
+   // Several sequences (Phase 6). The running sequence (its GDN / conv state, the draft's context ring,
+   // device scalars, KV pages, position and tokens) can be moved to one of Options::park_slots device
+@@ -172,6 +186,7 @@
+   // with nothing changed but evicted checkpoints, when the pool cannot take them).
+   int seq_park();
+   void seq_unpark(int a);
++  void seq_fork_prefix(int a);
+   void seq_swap(int a);
+   void seq_drop(int a);
+   void seq_suspend(int a);
+@@ -230,6 +245,7 @@
+   void save_checkpoint_from(const char* area, const std::vector<int32_t>& ids, const std::vector<int32_t>& pages,
+                             bool ring);
+   int prompt_chunks(const int32_t* ids, int n, int budget, bool keep_tail, int* last);
++  int* deferred_draft_tail_ = nullptr;
+   bool evict_checkpoint();           // the least recently used one; false when there is none
+   void spec_body(const SpecSampling& smp, int part = 0);  // part 1: the draft only, 2: the rest (0: all)
+   void spec_part(const SpecSampling& smp, int part);      // a masked step's part, captured by its settings
+@@ -242,6 +258,27 @@
+   GdnSpec gdn_spec(int gdn_layer) const;
+   bool fused(int T) const;
+   bf16* cap_for(int layer) const;
++  bool packed_last_only(int layer) const;
++  void gather_packed_ends(float* dst, const float* src, int columns, bool scatter);
++  int packed_final_rows_mode_ = 0;
++  bool trim_shared_prefix_ = false;
++  bool join_shared_gdn_ = false;
++  bool shared_suffix_graph_ = false;
++  int shared_gdn_layer_calls_ = 0;
++  bool shared_prefix_only_ = false;
++  int shared_prefix_trimmed_rows_ = 0;
++  bool final_output_unused(int layer) const;
++
++ public:
++  int study_shared_prefix_trimmed_rows() const { return shared_prefix_trimmed_rows_; }
++  int study_shared_gdn_layer_calls() const { return shared_gdn_layer_calls_; }
++
++ private:
++  bool packed_first_head_batch_ = false;
++  bool packed_draft_init_ = false;
++  int packed_draft_projection_groups_ = 0;
++  int packed_first_head_rows_ = 1;
++  int packed_last_attn_rows_ = 0, packed_last_mlp_rows_ = 0;
+   int32_t decode_step(int32_t id, float temperature, int top_k, float top_p, float uniform, float min_p, Penalty pen,
+                       LogprobSink lp, bool masked, bool biased);
+   // Penalty counts [vocab]: the running sequence's (-1), or parking area a's.
+@@ -256,7 +293,7 @@
+   void logits(const float* x_rows, int rows);  // final norm + lm_head into logits_
+   void gdn(int layer, int T);
+   void attn(int layer, int T);
+-  void mlp(int layer, int T);
++  void mlp(int layer, int T, float* rows);
+   // GEMM on the activation already quantized into aq_ / asf_ (out += when residual).
+   void gemm_q(const char* what, const LinearFp8& l, int T, float* out, bool residual);
+   void gemm_q(const char* what, const LinearFp4& l, int T, float* out, bool residual);
+@@ -270,7 +307,7 @@
+   // The input of a projection from its fp32 rows x [T][K] (FP8 projections: the producing kernel already
+   // wrote aq_; NVFP4 ones quantize here).
+   void quant_in(const LinearQ& l, const float* x, int T, int K);
+-  void mlp_fp8(const LayerWeights& L, int T);
++  void mlp_fp8(const LayerWeights& L, int T, float* rows);
+   void mark(const char* label);  // start of an op (profiling only)
+   void profile_collect(bool graph = false);  // after a step (graph: the replayed marks)
+ 
+@@ -371,6 +408,31 @@
+     int32_t scalars[kSeqScalars] = {};
+   };
+   std::vector<SeqState> parked_;
++  // Borrowed only during the packed target forward. Each lane owns its pages and recurrence.
++  struct PrefillLane {
++    int row, count;
++    const int32_t* pages;
++    float* ssm;
++    float* conv;
++  };
++  const std::vector<PrefillLane>* packed_prefill_ = nullptr;
++  struct PackedPrefillGraph {
++    std::vector<PrefillLane> lanes;
++    int projection_flags;
++    int prefix_position;
++    cudaGraphExec_t exec = nullptr;
++    int attention_rows = 0, mlp_rows = 0, gdn_calls = 0;
++    uint64_t used = 0;
++  };
++  std::vector<PackedPrefillGraph> packed_prefill_graphs_;
++  bool packed_prefill_graph_ = false;
++  int packed_prefill_graph_stats_[4]{};
++  int tail_graph_policy_ = 0;
++  int tail_graph_stats_[3]{};
++  void packed_target_forward(int rows);
++  void spec_begin_sampled(const int32_t* ids, int n, const SpecSampling& smp, uint64_t seed,
++                          int max_new, int32_t first);
++
+ 
+   // Batched steps (P6-10). While a batch is on, its lanes' step scalars live in the b_* arrays (lane z at
+   // offset z) and their page tables in the rows of b_pt_; the running sequence's own copies are stale.
+@@ -425,6 +487,7 @@
+     int tag = 0;       // 0: a whole step (or a masked one's two parts); a cut step's part: 1 the draft, 2 the rest
+     LaneRows clr;      // (tag 2: the draft rows it was captured with)
+     int total = 0, longest = 0;  // its shape (the rows of the part: tag 1 the draft's, otherwise the verify's)
++    bool tail_observed = false;
+   };
+   std::vector<BatchGraph> bgraphs_;
+   struct LaneRef {  // the host state of a lane's sequence
+@@ -447,6 +510,15 @@
+   void batch_rows(int n, int* rows);  // the lanes' rows of a batched step (DSpine)
+   void lane_note(SpecSampling& m, int rows, int tokens) const;
+   bool batch_adapt_ = false;
++  int batch_fixed_width_tree_ = 0;
++  bool batch_auto_verify_width_ = false;
++  int batch_verify_probe_policy_ = 0;
++  int batch_width_round_ = 0;
++  int batch_width_choice_ = 4;
++  int batch_width_tokens_[2]{};
++  double batch_width_seconds_[2]{};
++  int batch_lane_extra_[4]{};
++  unsigned batch_lane_wide_mask_ = 0;
+   float batch_hyst_ = 0.01f;
+   int batch_period_ = 8;   // batched steps between the decisions (Q27_SPEC_ADAPT_PERIOD)
+   float batch_alpha_ = 0.03125f;  // the lanes' moving averages (Q27_SPEC_ADAPT_BATCH_ALPHA)
+@@ -543,6 +615,7 @@
+   bool verify_ = false;         // chunk() runs a verify block (GDN without state advance, replay first)
+   int verify_paths_ = 1;        // draft tree paths of that block
+   bf16* cap_ = nullptr;         // target hidden of layers 5 / 19 / 33 / 47 / 61: [rows][5][5120] (null: off)
++  bf16* shared_prefix_cap_ = nullptr;
+   bf16* cap_buf_ = nullptr;     // [prefill_chunk][25600]
+   float* rep_ = nullptr;        // GDN verify inputs: [2][48][rep_rows_ tokens]
+   static constexpr size_t kRepTokenFloats =  // raw conv input, k, v, a | b per token
+--- a/engine/src/skinny.cu
++++ b/engine/src/skinny.cu
+@@ -9,6 +9,8 @@
+ // CTA of a tile adds the partials in split order (deterministic) and applies the epilogue.
+ #include <algorithm>
+ #include <cstdlib>
++
++#include <atomic>
+ 
+ #include "common.h"
+ #include "kernels.h"
+@@ -151,10 +153,11 @@
+ // (170-225 registers), so the extra 24 KiB of shared memory are free; the 8 warps no longer load and
+ // transpose the same activations each. The MMA inputs are the same.
+ constexpr int kActChunkBytes = kMaxTokens * 128;  // one chunk of the activations (kG = 8)
+-template <Fmt kFmt, int kStages, int kG, bool kWideB = false>
++template <Fmt kFmt, int kStages, int kG, bool kWideB = false, bool kSharedB = false, int kReadGroups = 0>
+ __global__ void __launch_bounds__(kWarps * 32) skinny_kernel(Params p) {
+   constexpr bool kFp4 = kFmt == Fmt::kFp4;
+-  constexpr bool kSmemB = kG == 8;
++  constexpr bool kSmemB = kG == 8 || kSharedB;
++  constexpr int kBChunkBytes = kG * 8 * 128;
+   extern __shared__ __align__(128) uint8_t smem[];
+   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
+   const int tile = blockIdx.x, split = blockIdx.y;
+@@ -200,7 +203,7 @@
+         for (int j = 0; j < 4; j++) cp_async16(base + dst[j], src[j] + int64_t(chunk) * 128);
+       }
+       if (kSmemB && acts) {
+-        const uint32_t abase = aring + (chunk % kStages) * kActChunkBytes;
++        const uint32_t abase = aring + (chunk % kStages) * kBChunkBytes;
+ #pragma unroll
+         for (int j = 0; j < 2; j++)
+           if (acopy[j]) cp_async16z(abase + adst[j], asrc[j] + (aok[j] ? int64_t(chunk) * 128 : 0), aok[j]);
+@@ -244,6 +247,47 @@
+   for (int gi = 0; gi < kG; gi++) acc[gi][0] = acc[gi][1] = acc[gi][2] = acc[gi][3] = 0.f;
+   for (int ch = 0; ch < chunks; ch++) {
+     const int st0 = s0 + ch * kChunkSteps;
++    if constexpr (kReadGroups > 0) {
++      static_assert(kFp4 && kSmemB && kG % kReadGroups == 0);
++      cp_async_wait<kStages - 2>();
++      __syncthreads();
++      const uint32_t base = ring + (ch % kStages) * kChunkBytes;
++      const uint32_t abase = aring + (ch % kStages) * kBChunkBytes;
++      uint32_t weights[kChunkSteps][4], weight_scale[kChunkSteps];
++#pragma unroll
++      for (int u = 0; u < kChunkSteps; ++u) {
++        const int column = 2 * u + lm_half;
++        ldmatrix_x4(weights[u], base + lm_row * 128 + ((column ^ (lm_row % 8)) * 16));
++        weight_scale[u] = ld_cached(wsf + int64_t(st0 + u) * 512);
++      }
++      issue(ch + kStages - 1);  // The prefetched chunk uses a different slot.
++#pragma unroll
++      for (int first = 0; first < kG; first += kReadGroups) {
++        uint32_t acts[kChunkSteps][kReadGroups][2], scales[kChunkSteps][kReadGroups];
++#pragma unroll
++        for (int j = 0; j < kReadGroups; ++j) {
++          const int group = first + j;
++          const int token = 8 * group + lane % 8;
++#pragma unroll
++          for (int pair = 0; pair < 2; ++pair) {
++            uint32_t fragment[4];
++            ldmatrix_x4(fragment, abase + token * 128 + (((4 * pair + lane / 8) ^ (token % 8)) * 16));
++            acts[2 * pair][j][0] = fragment[0], acts[2 * pair][j][1] = fragment[1];
++            acts[2 * pair + 1][j][0] = fragment[2], acts[2 * pair + 1][j][1] = fragment[3];
++          }
++#pragma unroll
++          for (int u = 0; u < kChunkSteps; ++u)
++            scales[u][j] = tok_ok[group] ? ld_cached(xsf[group] + int64_t(st0 + u) * 512) : 0u;
++        }
++#pragma unroll
++        for (int u = 0; u < kChunkSteps; ++u)
++#pragma unroll
++          for (int j = 0; j < kReadGroups; ++j)
++            if (8 * (first + j) < p.M)
++              mma_fp4(acc[first + j], weights[u], acts[u][j], weight_scale[u], scales[u][j]);
++      }
++      continue;
++    }
+     uint32_t B[kChunkSteps][kG][2], SA[kChunkSteps], SB[kChunkSteps][kG];
+ #pragma unroll
+     for (int u = 0; u < kChunkSteps; u++) {
+@@ -289,7 +333,7 @@
+     const uint32_t base = ring + (ch % kStages) * kChunkBytes;
+     if constexpr (kSmemB) {
+       // B fragments of the 8 groups: token 8 gi + lane % 8, pieces 4 h + lane / 8 (k-steps 2 h, 2 h + 1).
+-      const uint32_t abase = aring + (ch % kStages) * kActChunkBytes;
++      const uint32_t abase = aring + (ch % kStages) * kBChunkBytes;
+ #pragma unroll
+       for (int gi = 0; gi < kG; gi++) {
+         if (8 * gi >= p.M) break;  // (uniform)
+@@ -425,7 +469,71 @@
+   trace_point(3);
+ }
+ 
++
++template <bool kPackedEpilogue>
++__global__ void __launch_bounds__(128) skinny_reduce_rows_kernel(Params p) {
++  pdl_trigger();
++  const int row = (int(blockIdx.x) * blockDim.x + threadIdx.x) * 4;
++  const int tok = blockIdx.y;
++  pdl_wait();
++  if (row >= p.N) return;
++  const int64_t o = int64_t(tok) * p.N + row;
++  const int64_t stride = int64_t(p.M) * p.N;
++  float v[4] = {0.f, 0.f, 0.f, 0.f};
++  for (int sp0 = 0; sp0 < p.splits; sp0 += 8) {
++    float4 x[8];
++#pragma unroll
++    for (int u = 0; u < 8; ++u) {
++      x[u] = sp0 + u < p.splits
++               ? __ldcg(reinterpret_cast<const float4*>(p.part + (sp0 + u) * stride + o))
++               : make_float4(0.f, 0.f, 0.f, 0.f);
++    }
++#pragma unroll
++    for (int u = 0; u < 8; ++u) {
++      if (sp0 + u < p.splits) {
++        v[0] += x[u].x;
++        v[1] += x[u].y;
++        v[2] += x[u].z;
++        v[3] += x[u].w;
++      }
++    }
++  }
++  if constexpr (kPackedEpilogue) {
++    float scales[4] = {0.f, 0.f, 0.f, 0.f};
++    float residual[4] = {0.f, 0.f, 0.f, 0.f};
++    if (p.wscale) {
++      const float4 value = *reinterpret_cast<const float4*>(p.wscale + row);
++      scales[0] = value.x, scales[1] = value.y, scales[2] = value.z, scales[3] = value.w;
++    }
++    if (p.c) {
++      const float4 value = *reinterpret_cast<const float4*>(p.c + o);
++      residual[0] = value.x, residual[1] = value.y, residual[2] = value.z, residual[3] = value.w;
++    }
++    const float ascale = p.wscale ? p.ascale[tok] : 0.f;
++    float output[4];
++#pragma unroll
++    for (int e = 0; e < 4; ++e) {
++      float out = __fmul_rn(alpha_of(p.alpha, row + e), v[e]);
++      if (p.wscale) out = __fmul_rn(out, __fmul_rn(scales[e], ascale));
++      if (p.c) out = __fmaf_rn(p.beta, residual[e], out);
++      output[e] = out;
++    }
++    *reinterpret_cast<float4*>(p.d + o) = make_float4(output[0], output[1], output[2], output[3]);
++  } else {
++#pragma unroll
++    for (int e = 0; e < 4; ++e) {
++      float out = __fmul_rn(alpha_of(p.alpha, row + e), v[e]);
++      if (p.wscale) out = __fmul_rn(out, __fmul_rn(p.wscale[row + e], p.ascale[tok]));
++      if (p.c) out = __fmaf_rn(p.beta, p.c[o + e], out);
++      p.d[o + e] = out;
++    }
++  }
++}
++
++std::atomic<int> b4_fp4_fragment_calls[4]{};
++thread_local int b4_wide_split_k_calls[3]{};
+ int g_sms = 0;
++thread_local int row_reduction_calls[3] = {};
+ 
+ // The split-K sum of a wide call (P7-4): thread i sums outputs 4 i .. 4 i + 3 (4 rows of one token) over
+ // the splits in split order and applies the epilogue as the kG >= 4 path of skinny_kernel does (the same
+@@ -472,6 +580,9 @@
+   constexpr int kStages = Q27_SKINNY_STAGES;
+   constexpr int kSmem = kWarps * kStages * kChunkBytes;
+   constexpr int kSmem8 = kSmem + kStages * kActChunkBytes;  // kG = 8: the activations' ring as well
++  constexpr int kSharedStages = 2;
++  constexpr int kSmem4Shared = kSharedStages * (kWarps * kChunkBytes + 32 * 128);
++  constexpr int kSmem6Shared = kSharedStages * (kWarps * kChunkBytes + 48 * 128);
+   static bool attr = false;
+   if (!attr) {
+     Q27_CUDA(cudaFuncSetAttribute(skinny_kernel<kFmt, kStages, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
+@@ -479,6 +590,16 @@
+     Q27_CUDA(cudaFuncSetAttribute(skinny_kernel<kFmt, kStages, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
+     Q27_CUDA(cudaFuncSetAttribute(skinny_kernel<kFmt, kStages, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem8));
+     Q27_CUDA(cudaFuncSetAttribute(skinny_kernel<kFmt, kStages, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
++    Q27_CUDA(cudaFuncSetAttribute(skinny_kernel<kFmt, kSharedStages, 4, false, true>,
++                                  cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem4Shared));
++    Q27_CUDA(cudaFuncSetAttribute(skinny_kernel<kFmt, kSharedStages, 6, false, true>,
++                                  cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem6Shared));
++    if constexpr (kFp4) {
++      Q27_CUDA(cudaFuncSetAttribute(skinny_kernel<kFmt, kSharedStages, 6, false, true, 2>,
++                                    cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem6Shared));
++      Q27_CUDA(cudaFuncSetAttribute(skinny_kernel<kFmt, kSharedStages, 6, false, true, 3>,
++                                    cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem6Shared));
++    }
+     attr = true;
+   }
+   Params p{};
+@@ -518,29 +639,82 @@
+   // Split-K sums in their own kernel above Q27_SKINNY_EXT_REDUCE_M rows (default 1: every verify and batched
+   // step; P7-4. At M = 1 the last CTA is faster: decode 11.47 vs 11.74 ms).
+   const char* e_ext = getenv("Q27_SKINNY_EXT_REDUCE_M");
+-  p.ext_reduce = splits > 1 && M > (e_ext ? atoi(e_ext) : 1);
++  const char* wide_reduce = M == 48 ? getenv("Q27_SKINNY_48_SPLIT_K") : nullptr;
++  const int wide_mode = wide_reduce && (*wide_reduce == '1' || *wide_reduce == '2') ? *wide_reduce - '0' : 0;
++  p.ext_reduce = splits > 1 && M > (e_ext ? atoi(e_ext) : 1) && wide_mode != 2;
++  if (splits > 1 && M == 48 && !p.ext_reduce) ++b4_wide_split_k_calls[wide_mode == 2 ? 2 : 0];
+   p.counters = static_cast<int*>(ws);
+   p.part = reinterpret_cast<float*>(static_cast<uint8_t*>(ws) + cnt_bytes);
+   const dim3 grid(tiles, splits), block(kWarps * 32);
+   // M > 16: 16-byte activation loads (kWideB), except for calls of >= 1024 tiles (the lm_head: 250 -> 261 us
+   // at M = 32 with them; the other shapes 3-8% faster; P6-11).
+   const bool wide = tiles < kWideMaxTiles;
++  const char* shared_b_env = getenv("Q27_SKINNY_SHARE_ACT32");
++  const bool share_b = shared_b_env && *shared_b_env == '1';
++  const char* compact_b_env = getenv("Q27_SKINNY_COMPACT_ACT48");
++  const bool compact_b = compact_b_env && *compact_b_env == '1';
+   if (M <= 8)
+     launch_pdl(skinny_kernel<kFmt, kStages, 1>, grid, block, kSmem, s, p);
+   else if (M <= 16)
+     launch_pdl(skinny_kernel<kFmt, kStages, 2>, grid, block, kSmem, s, p);
++  else if (M <= 32 && share_b)
++    launch_pdl(skinny_kernel<kFmt, kSharedStages, 4, false, true>, grid, block, kSmem4Shared, s, p);
+   else if (M <= 32 && wide)
+     launch_pdl(skinny_kernel<kFmt, kStages, 4, true>, grid, block, kSmem, s, p);
+   else if (M <= 32)
+     launch_pdl(skinny_kernel<kFmt, kStages, 4>, grid, block, kSmem, s, p);
++  else if (M <= 48 && compact_b) {
++    if constexpr (kFp4) {
++      const char* group = getenv("Q27_SKINNY_48_FP4_FRAGMENT_GROUP");
++      const int size = group && (*group == '2' || *group == '3') ? *group - '0' : 0;
++      b4_fp4_fragment_calls[size].fetch_add(1, std::memory_order_relaxed);
++      if (size == 2)
++        launch_pdl(skinny_kernel<kFmt, kSharedStages, 6, false, true, 2>, grid, block, kSmem6Shared, s, p);
++      else if (size == 3)
++        launch_pdl(skinny_kernel<kFmt, kSharedStages, 6, false, true, 3>, grid, block, kSmem6Shared, s, p);
++      else
++        launch_pdl(skinny_kernel<kFmt, kSharedStages, 6, false, true>, grid, block, kSmem6Shared, s, p);
++    } else {
++      launch_pdl(skinny_kernel<kFmt, kSharedStages, 6, false, true>, grid, block, kSmem6Shared, s, p);
++    }
++  }
+   else  // (kG = 8 reads the activations from shared memory: kWideB is not used)
+     launch_pdl(skinny_kernel<kFmt, kStages, 8>, grid, block, kSmem8, s, p);
+-  if (p.ext_reduce)
+-    launch_pdl(skinny_reduce_kernel, dim3(unsigned(ceil_div(int64_t(M) * N / 4, 256))), dim3(256), 0, s, p);
++  if (p.ext_reduce) {
++    const char* mode = getenv("Q27_B4_SPLIT_K_ROW_REDUCE");
++    const auto packed_alignment =
++        (reinterpret_cast<uintptr_t>(p.c) | reinterpret_cast<uintptr_t>(p.d) |
++         reinterpret_cast<uintptr_t>(p.wscale)) % 16 == 0;
++    const dim3 row_grid(unsigned(ceil_div(N, 512)), unsigned(M));
++    if (((M == 32 && mode && *mode == '2') || wide_mode == 1) && N % 4 == 0 && packed_alignment) {
++      if (M == 32) ++row_reduction_calls[2];
++      if (M == 48) ++b4_wide_split_k_calls[1];
++      launch_pdl(skinny_reduce_rows_kernel<true>, row_grid, dim3(128), 0, s, p);
++    } else if (M == 32 && N % 4 == 0 && mode && *mode == '1') {
++      ++row_reduction_calls[1];
++      launch_pdl(skinny_reduce_rows_kernel<false>, row_grid, dim3(128), 0, s, p);
++    } else {
++      if (M == 32) ++row_reduction_calls[0];
++      if (M == 48) ++b4_wide_split_k_calls[0];
++      launch_pdl(skinny_reduce_kernel, dim3(unsigned(ceil_div(int64_t(M) * N / 4, 256))), dim3(256), 0, s, p);
++    }
++  }
+   Q27_CUDA(cudaGetLastError());
+ }
+ 
+ }  // namespace
++
++extern "C" __declspec(dllexport) int q27_study_b4_wide_split_k_calls(int mode) {
++  return mode >= 0 && mode < 3 ? b4_wide_split_k_calls[mode] : -1;
++}
++
++extern "C" __declspec(dllexport) int q27_study_b4_fp4_fragment_calls(int mode) {
++  return mode >= 0 && mode < 4 ? b4_fp4_fragment_calls[mode].load(std::memory_order_relaxed) : -1;
++}
++
++extern "C" __declspec(dllexport) int q27_study_row_reduce_count(int mode) {
++  return mode >= 0 && mode <= 2 ? row_reduction_calls[mode] : -1;
++}
+ 
+ void skinny_fp4(int M, int N, int K, const uint8_t* a, const uint8_t* a_sf, const uint8_t* w, const uint8_t* w_sf,
+                 const AlphaSegments& alpha, const float* c, float beta, float* d, void* ws, size_t ws_bytes,
+--- a/engine/src/spec.h
++++ b/engine/src/spec.h
+@@ -29,6 +29,8 @@
+   int8_t path[kTreeMax][kSpecBlock];      // nodes from the root: path[i][depth[i]] == i
+   int8_t owner[kTreeMax];                 // the path that writes the node's GDN result (-1: none)
+   int8_t leaf[kTreePaths];                // last node of each path
++  int8_t prepared_begin[kTreePaths];       // first depth owned by a batched draft path
++  int8_t prepared_parent[kTreePaths];      // row whose recurrent state starts that path
+   int8_t cidx[kTreeMax];                  // index of tok[i] among the candidates at its depth (root: 0)
+   int8_t ndraws[kTreeMax];                // draws made from the node (one per walk through it)
+   int8_t draws[kTreeMax][kTreePaths];     // their child nodes, in draw order (duplicates repeat)
+@@ -41,6 +43,7 @@
+   int top_k = 20;
+   float top_p = 1.f;
+   int paths = 1;            // draft walks merged into the tree (1: a chain)
++  int tree_verify_rows = 0;  // separate fixed verifier width, or the draft width when zero
+   // stop[0..1]: end-of-sequence ids: an accepted one ends the step as its last token (not fed). stop[2]: a token that
+   // also ends the step as its last one (the next step's anchor; -1: none): the end of the reasoning while the host
+   // waits for it (a forced tool call or a grammar follows it, see Model::spec_begin).
+@@ -74,7 +77,7 @@
+   uint8_t lane_seen = 0;
+   bool penalized() const { return pen.presence != 0.f || pen.frequency != 0.f; }
+   bool same(const SpecSampling& o) const {  // (the settings a captured step depends on)
+-    return temperature == o.temperature && top_k == o.top_k && top_p == o.top_p && paths == o.paths &&
++    return temperature == o.temperature && top_k == o.top_k && top_p == o.top_p && paths == o.paths && tree_verify_rows == o.tree_verify_rows &&
+            min_p == o.min_p && pen.presence == o.pen.presence && pen.frequency == o.pen.frequency &&
+            logprobs == o.logprobs && masked == o.masked && stop[2] == o.stop[2] && biased == o.biased &&
+            ignore_eos == o.ignore_eos && block == o.block;

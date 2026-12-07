@@ -1,0 +1,160 @@
+{
+  "base": {
+    "commit": "328ea56a89b92fcdc1fbd51c68159cc7a2db8375",
+    "source_payload_sha256": "4fb2143fc0e05c8623e264e1488376a7accf3e2639a8583fca5fe8b5170bf7c6",
+    "license": "MIT, Copyright (c) 2026 Masahiro Kiyota",
+    "files": {
+      "engine/src/model.h": "5336d0f919cc2635746ff0467f74a4c54ab6f9454677cdd7aff3eb90aa16e3ac",
+      "engine/src/model.cc": "f29f72ffbd854643599869d71030750243d3697d756a37764f8349e66f6a6f27",
+      "engine/src/capi.cc": "e7b48ed44594fb2a470e9b5b9202481d0bc99f9fe514206c92443219f0ae1bd9",
+      "engine/src/draft.cu": "e44b4a68bd7ec9ece17fc960d46fb7f6f792a7a7a63df4449ff93a6475bd86b6",
+      "engine/src/gdn.cu": "90498f8fa91e10e8ce56bd89cdd41c493531d8581550b937e03d7e05b6081795",
+      "engine/src/kernels.h": "a4093d513518c67506219c54e17f15f9661aec8a8a089e51d0fbb9f5f4ca72e0",
+      "engine/src/attention.cu": "9b86b607c02ce6b8d5c2b14180c6c63a58469cedd71f34dd753bcab5393e082c",
+      "engine/src/spec.h": "461af81ebdf7e70c1b8fcae73b88e290388e24f34ea12b693abb573c763e48c9",
+      "engine/src/skinny.cu": "4762309492527fffecf9b3a40d99ebe22e45ec04d8d08403836325706b784399",
+      "engine/src/draft.h": "75be2735a6e64384543ca6c98b10e1265ed188d0e2212ad88fdb0fa38fe3f438",
+      "engine/src/gemm_mma.cu": "e3ace5f6759c4e2337834dc3bf3a79fc5a6fccc3b810d7e33cb4bb2556d6f3ab",
+      "engine/src/draft.cc": "55807a5dcb6c6c9e8e8fb6b7b64d27f072521deeae99128c3dd58b3f001fcb42"
+    }
+  },
+  "patch": {
+    "file": "shared_prefix_native.patch",
+    "sha256": "629793523ae5c7cb6d3b4dc6c363b163c036e999d00d007f9151ee8cf5c94d85",
+    "patched_files": {
+      "engine/src/model.h": "5dc15d366811dbf354e6e31c370b2f7b33424a5db2359ff3ea96af9fb4dce859",
+      "engine/src/model.cc": "c18f59132bafc71e7e368c9181a53e27d8d29217b21db5664c199bd94c4ad2f6",
+      "engine/src/capi.cc": "15653bac5ef7df4f30c4de352ccddbda42d1c0b40a4eb2c45d4ed650b1cc8a9e",
+      "engine/src/draft.cu": "637b7599353984cc58bc0d4a99908ec41a99cad46d601902b95de6dc72d6ad96",
+      "engine/src/gdn.cu": "845a856f84c6642ce7c70734c65dcae9511325a4b8ae12afab353fe9f4af55b1",
+      "engine/src/kernels.h": "5cd3f9e6fa51c759aafeae591ff1e0f40a5170552d6de96d73bbcf848ed97e96",
+      "engine/src/attention.cu": "4821f55602b11e23ff397b3d18de4bacf00ee28fb76a629512b7c8785a254e2d",
+      "engine/src/spec.h": "fa545fc1897436eee05fef95bcc6bf6afab623bd0d6f64e5ecb10a0cfb2f9442",
+      "engine/src/skinny.cu": "39c2a97846ddaff00707312e8decb55ed7d219fe976648eaaed3d6fc3b1ba6b3",
+      "engine/src/draft.h": "3ff6866540e57a26acbafc78dfe16c6cb879b5729fc2596fbfe2393bb0a13732",
+      "engine/src/gemm_mma.cu": "c8e93fca6f7681533f0d3411c4e823d386d802eecf23a1d2a3848eb1297dee8d",
+      "engine/src/draft.cc": "cff8c8ee80c308762bfa235119e687467f60a1621b4c77f165d917755924955d"
+    }
+  },
+  "verified_build": {
+    "cmake_target": "q27",
+    "cuda_arch": "120a",
+    "dll_sha256": "98b857f913ef6cc765b23a06cea9144f96cc0be2851cd4ef22ce10a1cb10ed75",
+    "runtime_sha256": "d768d2333a85cfb1c1ac0af1de721434fda3bf185848c5cbedb7196ca057535a"
+  },
+  "benchmark": {
+    "model": "Qwen3.8-27B NVFP4",
+    "gpu": "RTX 5090",
+    "context_limit": 4096,
+    "concurrency": 4,
+    "output_tokens": 512,
+    "prefill_chunk": 3584,
+    "queue_policy": "shortest_prefill",
+    "native_options": {
+      "Q27_BATCH_FIXED_WIDTH_TREE": "14",
+      "Q27_SKINNY_SHARE_ACT32": "1",
+      "Q27_SKINNY_COMPACT_ACT48": "1",
+      "Q27_SKINNY_48_FP4_FRAGMENT_GROUP": "2",
+      "Q27_SKINNY_48_SPLIT_K": "1",
+      "Q27_B4_SPLIT_K_ROW_REDUCE": "2",
+      "Q27_DFLASH_GREEDY_RANK_B4": "0",
+      "Q27_PACKED_FP8_PROJECTIONS": "3",
+      "Q27_PACKED_FINAL_ROWS": "2",
+      "Q27_PACKED_FIRST_HEAD_BATCH": "1",
+      "Q27_PACKED_DRAFT_INIT": "1",
+      "Q27_PACKED_GDN": "1",
+      "Q27_GDN_CHUNK": "2",
+      "Q27_NO_PDL": "0",
+      "Q27_SKINNY_L2_CHUNKS": "8",
+      "Q27_B4_TAIL_GRAPH_POLICY": "0",
+      "Q27_GPU_BATCH_PACKED_PREFILL": "stream",
+      "Q27_PACKED_PREFILL_GRAPH": "1",
+      "Q27_EARLY_SHARED_FIRST": "1",
+      "Q27_TRIM_SHARED_PREFIX": "1",
+      "Q27_PACK_SHARED_SUFFIX": "1",
+      "Q27_JOIN_SHARED_GDN": "1",
+      "Q27_SHARED_SUFFIX_GRAPH": "1",
+      "Q27_PACK_ADJACENT_SHARED": "1",
+      "Q27_DEFER_PACKED_SHARED_DRAFT": "1",
+      "Q27_PACK_SHORT_SHARED_SUBSET": "1"
+    },
+    "exact_outputs": 72,
+    "matching_cases": [
+      {
+        "case": "full_context_all_shared",
+        "result": {
+          "ttft_ms": 273.9008999924408,
+          "decode_tok_s": 246.824954268576,
+          "throughput_tok_s": 831.5791196149804
+        },
+        "vllm_mtp3": {
+          "ttft_ms": 550.2632374999905,
+          "decode_tok_s": 118.90873624063681,
+          "throughput_tok_s": 403.4088061076519
+        },
+        "input_token_sha256": [
+          "35a11b57890eb2ef40b128ffa2bfab3c7a225812c3d7558a87858f50505406b2",
+          "5211246fc2177b242b5adc0db26cedb8d87cebcdf5d241c9d56b7ffd55fc9158",
+          "599f91ad9d8750432a862078c99ff3a444ca8a468353389d71d27ac67f049752",
+          "b52ca0e28d161f1f9155e2321bedee5b8be132bf6bb543b8640facfda744e3a5"
+        ],
+        "exact_output_token_sha256": [
+          "57a72fdfeb2906ad5342e3389063395570700162cdc49ec77f02b42c5c212d82",
+          "c167823ceb9603217677debd3c2bf38864d3b84e00d3f062d4becd532f515768",
+          "37befe4d3a4e6196ead5f120d730e5c6f252bb2922cce04e4bb275565a113058",
+          "9d8b2bce6b82e6650fb4329b56b577c9f18e94acbc4b1c34f433d634edcdc06e"
+        ]
+      },
+      {
+        "case": "full_context_mixed_pairs",
+        "result": {
+          "ttft_ms": 315.99009999627015,
+          "decode_tok_s": 216.3997903206428,
+          "throughput_tok_s": 746.2566647044721
+        },
+        "vllm_mtp3": {
+          "ttft_ms": 473.6541402500052,
+          "decode_tok_s": 124.83481824858309,
+          "throughput_tok_s": 429.7125487966204
+        },
+        "input_token_sha256": [
+          "723e1feea753858ba7384fabf58ced0e676fe73d1cc6e1b4ae717f28168813ed",
+          "0f8c8ac5a97558c129d3839c74fa5d9da8f8a849fae3a2d5a810dc54f82bb53d",
+          "5211246fc2177b242b5adc0db26cedb8d87cebcdf5d241c9d56b7ffd55fc9158",
+          "7340450108a43b05d17101962bf84f48c352ef09b54669758f4b285e690d56b5"
+        ],
+        "exact_output_token_sha256": [
+          "d19d9206d2594b2b7f163fe50f9d5dea6a4d5c914a84af457c75438c90200099",
+          "0dec087a4ce53da19f1cfff971bbac3ea560953365d6d92c3d8922a6548a1b38",
+          "c167823ceb9603217677debd3c2bf38864d3b84e00d3f062d4becd532f515768",
+          "8933ab7cb2476fd548cc8ff54907b5c72240382edf01c80add3e20d9721ba801"
+        ]
+      },
+      {
+        "case": "mixed_all_shared",
+        "result": {
+          "ttft_ms": 185.97604999376927,
+          "decode_tok_s": 229.6604676420869,
+          "throughput_tok_s": 817.4308507572548
+        },
+        "vllm_mtp3": {
+          "ttft_ms": 464.38996224998164,
+          "decode_tok_s": 132.588692356634,
+          "throughput_tok_s": 463.3276318479393
+        },
+        "input_token_sha256": [
+          "723e1feea753858ba7384fabf58ced0e676fe73d1cc6e1b4ae717f28168813ed",
+          "13743e69b84de36b69e4927a866002f7f76c8fbb7232f1ff4ce11fa7fc959973",
+          "a1ed82f138e7257c300acefde1330b22899024b141f6558e657cbf8a7e2fd370",
+          "242efeff9a36c267022a95781f2cd902cc4b1faa822cbd37b552c2de71ca485c"
+        ],
+        "exact_output_token_sha256": [
+          "d19d9206d2594b2b7f163fe50f9d5dea6a4d5c914a84af457c75438c90200099",
+          "26fdef06b341ae3babe5a4335b7c509a6788da1ac9772168099e0736d0539af2",
+          "6a805e7dbb49fec3529551170756f98ea57c6549a54915f12221090795941821",
+          "a1b79b7f107d88d0c40c66a0c7e9ca5e358f12e052bea32c04d65dfd07b5b08a"
+        ]
+      }
+    ]
+  }
+}
